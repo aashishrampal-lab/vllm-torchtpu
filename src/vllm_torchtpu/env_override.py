@@ -70,6 +70,15 @@ os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "0"
 # turning this off loses nothing and is what lets a warm start reuse them.
 os.environ.setdefault("VLLM_USE_MEGA_AOT_ARTIFACT", "0")
 
+# OpenCV caps FFmpeg's decoder at min(CPUs, 16) threads but gives its frame
+# converter (swscale) every CPU, unless OPENCV_FFMPEG_THREADS (or a capture's
+# CAP_PROP_N_THREADS) sets both. On a 224-CPU host that takes vLLM's decode of a
+# 61-frame 480x832 H.264 clip from 37 to 54 ms; 12 to 20 threads decode it in
+# 37-39 ms, with the same frames at every count.
+os.environ.setdefault(
+    "OPENCV_FFMPEG_THREADS", str(min(16, len(os.sched_getaffinity(0))))
+)
+
 
 def _apply_raiden_premapped_buffer_default() -> None:
     """Size libtpu's premapped (DMA-mapped) host buffer pool for Raiden P/D.
