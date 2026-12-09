@@ -3245,6 +3245,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         _registered_h2d_sources=set(),
         _token_padding_state=None,
         _needs_host_schedule=False,
+        _token_lookback=None,
         pcp_manager=None,
         sequence_layout_planner=SimpleNamespace(
             prepare_dummy=lambda **kw: SimpleNamespace(
@@ -5246,6 +5247,7 @@ def _glue_runner(
         device=torch.device("cpu"),
         _precompile_timed=lambda name: contextlib.nullcontext(),
         _mtp_prefill_only=False,
+        _token_lookback=None,
     )
     # StructuredDecodingManager's verify target rows: max_num_reqs * (1 + K)
     # padded to a token bucket.
