@@ -11,12 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Named launch profiles for experimental variants.
+"""Launch profiles: each maps a slot of `variants.VARIANTS` to a variant name.
 
-Nothing reads these at serve time yet; the first experiment that needs a
-profile adds the lookup.
+`baseline` selects no experimental variant, so it serves what main serves.
 """
 
-PROFILES = {
-    "baseline": {"variant": "default", "overrides": {}},
-}
+DEFAULT_PROFILE = "baseline"
+PROFILES: dict[str, dict[str, str | list[str]]] = {"baseline": {}}

@@ -11,6 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Experimental variants: not served by default, not covered by the plan snapshots."""
+"""Experimental variants by slot (`{slot: {name: variant}}`); none yet."""
 
-EXPERIMENTAL_VARIANTS: dict[str, dict] = {}
+VARIANTS: dict[str, dict[str, object]] = {}

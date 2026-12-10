@@ -43,5 +43,5 @@ vllm serve mistralai/Devstral-Small-2-24B-Instruct-2512 \
   layer is needed).
 - `variants.py`, `plans.py`, `validation/plan_snapshots/`: the supported
   variant and parallel plans.
-- `experimental/`: a sandbox nothing outside it imports. Select a profile at
-  launch with `--additional-config '{"model_plan": {"profile": "<name>"}}'`.
+- `experimental/`: a sandbox nothing outside it imports; it holds no variant
+  yet.
