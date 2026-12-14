@@ -33,12 +33,14 @@ def _make_manager(
     max_token_budget=None,
     budget_range=(64, 4096),
     model_cls=Mock,
+    use_dp=False,
 ):
     model = model_cls()
-    model.use_data_parallel = False
+    model.use_data_parallel = use_dp
     if forward is not None:
         model.encoder_cudagraph_forward = forward
     model.get_encoder_cudagraph_config.return_value = SimpleNamespace(
+        modalities=["image", "video"],
         capture_axes=(),
         padding_logics={},
         paths=paths
@@ -66,7 +68,7 @@ def _make_manager(
             encoder_cudagraph_max_vision_items_per_batch=2,
             encoder_cudagraph_max_frames_per_batch=0,
         ),
-        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        parallel_config=SimpleNamespace(tensor_parallel_size=2 if use_dp else 1),
     )
     return mm.MMEncoderManager(config, torch.device("cpu"), model)
 
@@ -184,16 +186,48 @@ def test_padding_clears_previous_request_and_preserves_defaults(manager):
     torch.testing.assert_close(result["pixels"][1:], torch.zeros(3, 2))
 
 
+@pytest.mark.parametrize(
+    "spans",
+    [
+        [(0, 5), (5, 11)],
+        [(0, 16)],
+        [(3, 4)],  # past the storage's start, shorter than a chunk
+        [(4, 6), (6, 8)],
+        [(9, 16)],
+        [(2, 4), (7, 10)],  # a gap between the parts
+        [(7, 10), (2, 4)],  # out of storage order, as batch packing gives
+        [(0, 2), (30, 33)],  # one storage, wider than the budget
+    ],
+)
+@pytest.mark.parametrize("one_storage", [True, False])
+def test_host_rows_reach_the_device_at_the_template_shape(spans, one_storage):
+    template = torch.zeros(16, 3, dtype=torch.bfloat16)
+    storage = torch.randn(40, 3)
+    parts = [storage[a:b] if one_storage else storage[a:b].clone() for a, b in spans]
+    rows = torch.cat(parts)
+    out = mm.rows_to_device(mm.HostRowSlices(tuple(parts)), template, torch.clone)
+    assert out.shape == template.shape
+    assert out.dtype == template.dtype
+    torch.testing.assert_close(out[: len(rows)], rows.to(torch.bfloat16))
+    assert not out[len(rows) :].any()
+
+
+@pytest.mark.parametrize("host_batches", [True, False])
 @pytest.mark.parametrize("serving", [True, False], ids=["run", "capture"])
 def test_budget_inputs_reach_the_forward_at_the_template_shape(
-    compile_mock, monkeypatch, serving
+    compile_mock, monkeypatch, host_batches, serving
 ):
-    """Warm-up and serving pad the hook's inputs alike."""
+    """Warm-up and serving pad the hook's pixels alike, from host slices or a
+    device tensor."""
     manager = _make_manager(
         lambda budget: {"pixels": torch.zeros(budget, 2)}, model_cls=_BudgetInputsModel
     )
+    manager.takes_host_batches = manager.host_batches = host_batches
     rows = torch.arange(6.0).reshape(3, 2)
-    manager.model.prepare_encoder_budget_inputs = Mock(return_value={"pixels": rows})
+    on_host = host_batches or not serving  # the warm-up stand-in is on the host
+    manager.model.prepare_encoder_budget_inputs = Mock(
+        return_value={"pixels": mm.HostRowSlices((rows,)) if on_host else rows}
+    )
     seen = []
     manager._compiled_budget_forward.side_effect = lambda values, *, path: (
         seen.append(values["pixels"]) or torch.ones(4, 3)
@@ -207,6 +241,56 @@ def test_budget_inputs_reach_the_forward_at_the_template_shape(
     assert pixels.shape == (4, 2)
     assert torch.equal(pixels[:3], rows)
     assert not pixels[3:].any()
+
+
+def test_oversized_host_batch_chunks_vllms_device_batch(compile_mock, monkeypatch):
+    """A group past the largest budget gets the batch vLLM would upload: joined
+    pixels on the device, `keep_on_cpu` fields on the host."""
+    manager = _make_manager(lambda budget: {"pixels": torch.zeros(budget, 2)})
+    manager.device = torch.device("meta")
+    manager.host_batches, manager.keep_on_cpu = True, {"video_grid_thw"}
+    seen = {}
+    monkeypatch.setattr(mm, "get_video_chunk_patch_size", lambda *_, **__: 4)
+    monkeypatch.setattr(
+        mm, "embed_multimodal_chunked", lambda _, kwargs, __: seen.update(kwargs) or []
+    )
+    grid = torch.tensor([[3, 2, 2]])
+    parts = (torch.ones(8, 2), torch.ones(4, 2))
+    manager._execute_group(
+        {"pixel_values_videos": mm.HostRowSlices(parts), "video_grid_thw": grid},
+        [EncoderItemSpec(input_size=12, output_tokens=12)],
+    )
+    assert seen["pixel_values_videos"].is_meta
+    assert seen["pixel_values_videos"].shape == (12, 2)
+    assert seen["video_grid_thw"] is grid
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_host_batches_only_for_steps_the_manager_encodes(
+    compile_mock, monkeypatch, mixed
+):
+    """A step with a modality the manager does not encode uploads as before."""
+    manager = _make_manager(lambda budget: {"pixels": torch.zeros(budget, 2)})
+    manager.takes_host_batches = True
+    upstream = Mock()
+    monkeypatch.setattr(mm.gpu_model_runner, "group_and_batch_mm_kwargs", upstream)
+    item = {
+        "pixel_values": SimpleNamespace(field=SimpleNamespace(keep_on_cpu=False)),
+        "image_grid_thw": SimpleNamespace(field=SimpleNamespace(keep_on_cpu=True)),
+    }
+    items = [("image", item), *([("audio", {})] if mixed else [])]
+    with mm.host_encoder_batches(SimpleNamespace(encoder_cudagraph_manager=manager)):
+        mm.gpu_model_runner.group_and_batch_mm_kwargs(
+            items, device="tpu", pin_memory=True
+        )
+        assert manager.host_batches is not mixed
+    assert mm.gpu_model_runner.group_and_batch_mm_kwargs is upstream
+    assert not manager.host_batches
+    if mixed:
+        upstream.assert_called_once_with(items, device="tpu", pin_memory=True)
+    else:
+        upstream.assert_called_once_with(items)
+        assert manager.keep_on_cpu == {"image_grid_thw"}
 
 
 def test_exact_shape_uses_input_without_overwriting_template(manager):
@@ -669,6 +753,58 @@ def test_capture_model_passes_encoder_step_budget_to_precompile(
         runner.model.precompile_audio_encoder.assert_called_once_with(
             max_step_tokens=expected
         )
+
+
+_PATH = SimpleNamespace(min_token_budget=None, allow_zero_tokens=False)
+
+
+def _gate_runner(manager, **config):
+    """A runner whose encoder gates read `config` over a plain single-host one."""
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    runner = object.__new__(TPUModelRunner)
+    runner.__dict__.update(
+        {
+            "speculative_config": None,
+            "_dp_lockstep_enabled": lambda: False,
+            "is_multimodal_pruning_enabled": False,
+            "requires_sequential_video_encoding": False,
+            "lora_config": None,
+            "mm_budget": SimpleNamespace(encoder_cache_size=64),
+            "vllm_config": manager.vllm_config,
+            "model": manager.model,
+            "dtype": torch.float32,
+            **config,
+        }
+    )
+    return runner
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "runner_config", "manager_kwargs", "host_batches"),
+    [
+        (_BudgetInputsModel, {}, {}, True),
+        (Mock, {}, {}, False),
+        (_BudgetInputsModel, {}, {"use_dp": True}, False),
+        (_BudgetInputsModel, {}, {"paths": dict.fromkeys("ab", _PATH)}, False),
+        (_BudgetInputsModel, {"_dp_lockstep_enabled": lambda: True}, {}, False),
+        (_BudgetInputsModel, {"is_multimodal_pruning_enabled": True}, {}, False),
+        (_BudgetInputsModel, {"requires_sequential_video_encoding": True}, {}, False),
+        (_BudgetInputsModel, {"lora_config": object()}, {}, False),
+        (_BudgetInputsModel, {"mm_budget": None}, {}, False),
+    ],
+)
+def test_host_batches_only_where_batches_run_in_budget_graphs(
+    compile_mock, model_cls, runner_config, manager_kwargs, host_batches
+):
+    """Host batches reach only configs that encode through the budget graphs."""
+    manager = _make_manager(
+        lambda budget: {"pixels": torch.zeros(budget, 2)},
+        model_cls=model_cls,
+        **manager_kwargs,
+    )
+    _gate_runner(manager, **runner_config)._maybe_enable_layout_free_encoder(manager)
+    assert manager.takes_host_batches is host_batches
 
 
 @pytest.mark.parametrize("image_limit", [1, 0], ids=["image", "no_image"])

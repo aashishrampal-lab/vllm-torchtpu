@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for the Qwen3-VL processor patches."""
 
+import inspect
 from types import MethodType, SimpleNamespace
 
 import numpy as np
@@ -274,7 +275,7 @@ def test_budget_inputs_match_upstream_metadata_padded(modality, pixel_dtype):
         grid, max_frames_per_batch=max_frames_per_batch
     )
     if modality is None:
-        stand_in = got["pixel_values"]
+        (stand_in,) = got["pixel_values"].parts
         assert stand_in.shape == template["pixel_values"].shape
         assert stand_in.dtype == pixel_dtype
     else:
@@ -287,3 +288,32 @@ def test_budget_inputs_match_upstream_metadata_padded(modality, pixel_dtype):
         assert torch.equal(torch.as_tensor(got[key]), torch.as_tensor(want[key])), key
     assert got["sequence_lengths"] is None
     assert want["sequence_lengths"] is None
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+@pytest.mark.parametrize("selected_again", [False, True])
+def test_host_item_selection_matches_upstream(modality, selected_again):
+    """Host batches leave the selected items' pixels as slices, which hold
+    upstream's concatenation in order, also for a group of a split batch."""
+    model_cls = qwen3_vl.Qwen3VLForConditionalGeneration
+    upstream = inspect.unwrap(model_cls.select_encoder_cudagraph_items)
+    model = SimpleNamespace()
+    for name in (
+        "get_input_modality",
+        "_get_grid_thw_by_modality",
+        "_get_pixel_values_by_modality",
+    ):
+        setattr(model, name, MethodType(getattr(model_cls, name), model))
+    grid = [[1, 2, 4], [2, 4, 2], [1, 4, 4]]
+    pixels = torch.randn(sum(t * h * w for t, h, w in grid), 3)
+    pixel_key = "pixel_values" if modality == "image" else "pixel_values_videos"
+    mm_kwargs = {pixel_key: pixels, f"{modality}_grid_thw": torch.tensor(grid)}
+    indices = [2, 0, 1]
+    select = patch._select_encoder_items(upstream)
+    want = upstream(model, mm_kwargs, indices)
+    if selected_again:
+        mm_kwargs = select(model, mm_kwargs, [0, 1, 2])
+    got = select(model, mm_kwargs, indices)
+    assert got.keys() == want.keys()
+    assert torch.equal(got[pixel_key].joined(), want[pixel_key])
+    assert got[f"{modality}_grid_thw"] == want[f"{modality}_grid_thw"]
