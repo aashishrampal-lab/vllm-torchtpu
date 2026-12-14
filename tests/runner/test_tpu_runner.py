@@ -18,7 +18,7 @@ import inspect
 import weakref
 from collections import defaultdict
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
@@ -5099,6 +5099,50 @@ def test_chunk_mm_inputs_skip_chunks_without_embeddings(tokens, want):
         (chunk_embeds,), chunk_mask = got
         assert torch.equal(chunk_embeds, embeds[want[0]])
         assert torch.equal(chunk_mask, mask[want[1]])
+
+
+@pytest.mark.parametrize("pp_first", [True, False])
+def test_row_handle_warmup_merges_fit_each_token_bucket(monkeypatch, pp_first):
+    """Warm-up copies items into each smaller output size and merges row
+    handles through the real merge at every encoder budget and token bucket,
+    two outputs only where two placeholders fit, and only on the pipeline
+    stage that embeds tokens."""
+    from vllm_torchtpu.models.vllm.multimodal_utils import merge_multimodal_embeddings
+    from vllm_torchtpu.runner import mm_encoder_manager, mm_encoder_rows, tpu_runner
+    from vllm_torchtpu.runner.mm_encoder_manager import MMEncoderManager
+
+    manager = object.__new__(MMEncoderManager)
+    manager.row_handles = True
+    manager.output_rows = {4: 4, 8: 8}
+    manager.upload = lambda host: host
+    manager.config = SimpleNamespace(out_hidden_size=2)
+    manager.dtype = torch.float32
+    merges = []
+
+    def embed_input_ids(input_ids, multimodal_embeddings=None, *, is_multimodal=None):
+        merges.append((input_ids.shape[0], int(is_multimodal.sum())))
+        embeds = torch.ones(input_ids.shape[0], 2)
+        return merge_multimodal_embeddings(embeds, multimodal_embeddings, is_multimodal)
+
+    runner = object.__new__(TPUModelRunner)
+    runner.encoder_cudagraph_manager = manager
+    runner._pp_is_first = pp_first
+    runner.model = SimpleNamespace(embed_input_ids=embed_input_ids)
+    runner.supports_mm_inputs = True
+    runner.num_tokens_paddings = [1, 16]
+    runner.max_num_tokens = 16
+    runner.device = torch.device("cpu")
+    runner._registered_h2d_sources = set()
+    runner._unfenced_h2d_sources = []
+    runner._wait_input_staging_fence = runner._record_input_staging_fence = Mock()
+    for module in (tpu_runner, mm_encoder_rows):
+        monkeypatch.setattr(module, "synchronize_tensors", Mock())
+    copies = Mock()  # `own_rows` flushes each copy alone.
+    monkeypatch.setattr(mm_encoder_manager, "synchronize_tensors", copies)
+    TPUModelRunner._precompile_layout_free_embeds(runner)
+    assert set(merges) == ({(1, 1), (16, 1), (16, 2)} if pp_first else set())
+    shapes = {args[0][0].shape for args, _ in copies.call_args_list}
+    assert shapes == ({(4, 2)} if pp_first else set())
 
 
 @pytest.mark.parametrize("fatal", [False, True])

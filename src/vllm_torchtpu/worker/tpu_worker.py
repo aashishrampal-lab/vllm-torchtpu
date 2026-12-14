@@ -753,10 +753,10 @@ class TPUWorker(WorkerBase):
         # Some KV connectors allocate HBM AFTER profile_run completes — e.g.,
         # an offload spec with a host<->device transfer staging buffer, or a
         # P/D disagg connector with NCCL receive buffers. An adapter swap
-        # holds HBM only while it runs, and the buffered pipeline hand-off and
-        # the megakernel allocate their buffers after profile_run too. vLLM's
-        # normal accounting misses those bytes, so subtract them from the
-        # KV-cache budget.
+        # holds HBM only while it runs, and the buffered pipeline hand-off,
+        # the megakernel and encoder outputs held as row handles allocate
+        # after profile_run too. vLLM's normal accounting misses those bytes,
+        # so subtract them from the KV-cache budget.
         reserves = self.model_runner.post_profile_hbm_reserves()
         local_available = budget.available - sum(reserves)
         # A model adapter that owns its cache can report the bytes that cache

@@ -175,6 +175,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.lora.lora_manager import TPUWorkerLoRAManager
 from vllm_torchtpu.megakernel import adapter as megakernel_adapter
+from vllm_torchtpu.models.vllm.multimodal_utils import padded_embeddings
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -204,6 +205,13 @@ from vllm_torchtpu.runner.mm_encoder_manager import (
     SupportsAudioEncoderWarmup,
     host_encoder_batches,
     maybe_create_mm_encoder_manager,
+    row_handles_reason,
+)
+from vllm_torchtpu.runner.mm_encoder_rows import (
+    EncoderEmbeds,
+    EncoderRows,
+    SupportsFinishWarmupMerge,
+    Upload,
 )
 from vllm_torchtpu.runner.mm_video_chunking import chunked_video_encoding
 from vllm_torchtpu.runner.model_adapters import (
@@ -766,6 +774,16 @@ def _group_uses_rpa_smem_page_table(
     return any(
         getattr(layer.get_attn_backend(), "uses_rpa_smem_page_table", True)
         for layer in resolved
+    )
+
+
+def _concat_mm_embeds(embeds: list, upload: Upload) -> "torch.Tensor | EncoderEmbeds":
+    """A step's multimodal embeddings in order: row handles when every item is
+    one (`runner.mm_encoder_rows`), else one tensor."""
+    if all(isinstance(e, EncoderRows) for e in embeds):
+        return EncoderEmbeds(embeds)
+    return torch.cat(
+        [e.tensor(upload) if isinstance(e, EncoderRows) else e for e in embeds]
     )
 
 
@@ -4354,22 +4372,135 @@ class TPUModelRunner(GPUModelRunner):
             return "no encoder cache budget"
         return None
 
+    def _encoder_row_handles_reason(self) -> str | None:
+        """Why encoder outputs stay vLLM's per-item tensors, or None if they
+        are row handles (see `runner.mm_encoder_rows`). Config and model
+        decide it, so profiling reserves their HBM before the encoder's
+        manager exists."""
+        from vllm.distributed.ec_transfer import has_ec_transfer
+
+        spec = self.speculative_config
+        if has_ec_transfer():
+            return "an EC connector saves and loads encoder outputs as tensors"
+        if spec is not None and spec.method != "ngram":
+            return f"the {spec.method} drafter reads encoder outputs"
+        return self._encoder_outside_budget_graphs() or row_handles_reason(
+            self.vllm_config, self.model
+        )
+
     def _maybe_enable_layout_free_encoder(self, manager: MMEncoderManager) -> None:
         """Hand the encoder its batches on the host (see `host_encoder_batches`)
-        unless this config encodes outside the budget graphs."""
-        reason = self._encoder_outside_budget_graphs() or manager.enable_host_batches()
-        if reason is None:
-            logger.info("Multimodal encoder takes host batches: pixels in chunks.")
-        else:
-            logger.info("Multimodal encoder uploads pixels per batch: %s.", reason)
+        unless this config encodes outside the budget graphs, and keep its
+        outputs as row handles where `_encoder_row_handles_reason` allows."""
+        host = self._encoder_outside_budget_graphs() or manager.enable_host_batches()
+        rows = self._encoder_row_handles_reason()
+        manager.row_handles = rows is None
+        logger.info(
+            "Multimodal encoder batches: %s; outputs: %s.",
+            "on the host" if host is None else f"uploaded per batch ({host})",
+            "row handles" if rows is None else f"per-item tensors ({rows})",
+        )
+
+    def encoder_rows_hbm_reserve_bytes(self) -> int:
+        """HBM row handles may take beyond vLLM's per-item outputs, which the
+        KV cache must leave free; 0 without row handles. A cached item keeps
+        the smallest warmed output that holds it (`MMEncoderManager.own_rows`),
+        under twice its rows when budgets at most double and it fills half the
+        smallest: padding under the encoder cache size in output rows."""
+        if self._encoder_row_handles_reason() is not None:
+            return 0
+        assert self.mm_budget is not None
+        model: Any = self.model  # `row_handles_reason` checked encoder replay.
+        row = model.get_encoder_cudagraph_config().out_hidden_size
+        itemsize = cast(torch.dtype, self.dtype).itemsize
+        return self.mm_budget.encoder_cache_size * row * itemsize
+
+    @torch.no_grad()
+    def _precompile_layout_free_embeds(self) -> None:
+        """Compile the copies of `MMEncoderManager.own_rows` and the embedding
+        merge of row handles (`EncoderEmbeds.gather`): with the gather of one
+        encoder output fused in, at every encoder budget and token bucket; and
+        for several outputs, each one's gather at every budget and the merge
+        of their rows at every bucket.
+
+        A separate program for a one-output gather would need a flush of its
+        own, which holds the host until the encoder is done.
+        """
+        manager = self.encoder_cudagraph_manager
+        if not isinstance(manager, MMEncoderManager) or not manager.row_handles:
+            return
+        # A later pipeline stage embeds no tokens, as in `_dummy_run`.
+        if not self._pp_is_first:
+            return
+        hidden, dtype = manager.config.out_hidden_size, manager.dtype
+        one = np.zeros(1, dtype=np.int64)
+        finish = (
+            self.model.finish_warmup_merge
+            # pyrefly: ignore[unsafe-overlap]
+            if isinstance(self.model, SupportsFinishWarmupMerge)
+            else None
+        )
+
+        def merge(sources: list[torch.Tensor], num_tokens: int) -> None:
+            # A serving chunk's fence discipline: release the previous merge's
+            # host sources, fence this one's.
+            self._wait_input_staging_fence()
+            is_mm = torch.zeros(num_tokens, dtype=torch.bool)
+            is_mm[: len(sources)] = True
+            ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
+            parts = [EncoderRows(source, one) for source in sources]
+            _, embeds = self._get_model_inputs(ids, ([EncoderEmbeds(parts)], is_mm))
+            assert embeds is not None
+            synchronize_tensors([embeds])
+            self._record_input_staging_fence()
+            if finish is not None:
+                finish(num_tokens)
+
+        def outputs(rows: int, count: int) -> list[torch.Tensor]:
+            # Shaped as the budget graph's output, which row handles index.
+            return [
+                torch.zeros(rows, hidden, dtype=dtype).to(self.device)
+                for _ in range(count)
+            ]
+
+        output_rows = sorted(set(manager.output_rows.values()))
+        if not output_rows:
+            return
+        for rows in output_rows:  # `own_rows` copies items of larger outputs.
+            for size in (n for n in output_rows if n < rows):
+                manager.own_rows(EncoderRows(outputs(rows, 1)[0], np.arange(size)))
+        # Two outputs fill two placeholders, which a 1-token bucket lacks.
+        shared = [n for n in self.num_tokens_paddings if n >= 2]
+        for rows in output_rows:
+            source = outputs(rows, 1)
+            for num_tokens in self.num_tokens_paddings:
+                merge(source, num_tokens)
+            if shared:
+                merge(outputs(rows, 2), shared[0])
+        for num_tokens in shared[1:]:
+            merge(outputs(output_rows[0], 2), num_tokens)
 
     def _get_model_inputs(
         self,
         input_ids: torch.Tensor,
-        mm_embed_inputs: tuple[list[torch.Tensor], torch.Tensor] | None,
+        mm_embed_inputs: tuple[Sequence[torch.Tensor | EncoderEmbeds], torch.Tensor]
+        | None,
     ):
         if self.supports_mm_inputs:
-            mm_embeds, is_mm_embed = mm_embed_inputs or (None, None)
+            mm_inputs, is_mm_embed = mm_embed_inputs or (None, None)
+            mm_embeds, valid_rows = mm_inputs, None
+            if mm_inputs and isinstance(handles := mm_inputs[0], EncoderEmbeds):
+                # Row handles (a step's are one `EncoderEmbeds`): a gather at
+                # the token bucket's shape, whose first rows the merge reads.
+                assert len(mm_inputs) == 1
+                valid_rows = len(handles)
+                mm_embeds = [
+                    handles.gather(
+                        input_ids.shape[0],
+                        self.max_num_tokens,
+                        lambda host: stage_h2d_upload(self, host),
+                    )
+                ]
 
             # _gather_mm_embeddings returns is_mm_embed on the host, sized to
             # the number of scheduled tokens, but TPU pads input_ids to a fixed
@@ -4392,11 +4523,12 @@ class TPUModelRunner(GPUModelRunner):
             # NOTE(woosuk): To unify token ids and soft tokens (vision
             # embeddings), we always use embeddings (rather than token ids)
             # as input to the multimodal model, even when the input is text.
-            inputs_embeds = self.model.embed_input_ids(
-                input_ids,
-                multimodal_embeddings=mm_embeds,
-                is_multimodal=is_mm_embed,
-            )
+            with padded_embeddings(valid_rows):
+                inputs_embeds = self.model.embed_input_ids(
+                    input_ids,
+                    multimodal_embeddings=mm_embeds,
+                    is_multimodal=is_mm_embed,
+                )
 
             return None, inputs_embeds
         else:
@@ -4801,7 +4933,9 @@ class TPUModelRunner(GPUModelRunner):
                 scheduler_output
             )
             if mm_embeds_list:
-                mm_embeds_flat = torch.cat(mm_embeds_list)
+                mm_embeds_flat = _concat_mm_embeds(
+                    mm_embeds_list, lambda host: stage_h2d_upload(self, host)
+                )
             req_tok = np.array(
                 [
                     scheduler_output.num_scheduled_tokens[r]
@@ -7036,6 +7170,7 @@ class TPUModelRunner(GPUModelRunner):
                 ),
             ),
             megakernel=self.megakernel_hbm_reserve_bytes(),
+            encoder_rows=self.encoder_rows_hbm_reserve_bytes(),
         )
 
     def megakernel_hbm_reserve_bytes(self) -> int:
@@ -8831,6 +8966,7 @@ class TPUModelRunner(GPUModelRunner):
                         self.encoder_cudagraph_manager.precompile_vision_encoder(
                             max_step_tokens=max_step_tokens
                         )
+                        self._precompile_layout_free_embeds()
                 if audio_model is not None:
                     with self._precompile_timed("multimodal audio encoder"):
                         audio_model.precompile_audio_encoder(
