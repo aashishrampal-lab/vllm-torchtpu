@@ -387,6 +387,8 @@ def test_the_spawn_binds_a_worker_of_a_sliced_pipeline_into_its_slices_world(
         "WORLD_SIZE": "8",
         "LOCAL_WORLD_SIZE": "8",
     }
+
+
 # libtpu's chips in PCI address order on a ct6e-standard-8t (2x4) pod, with the
 # second tray out of index order too so an offset shows.
 _V6E_8T_ORDER = (2, 1, 3, 0, 7, 5, 6, 4)
@@ -451,7 +453,7 @@ def _spawn_chip_env(install, parallel_config):
         return "handle"
 
     spawn = install(make_worker_process)
-    config = SimpleNamespace(parallel_config=parallel_config)
+    config = SimpleNamespace(parallel_config=parallel_config, additional_config={})
     for local_rank in range(parallel_config.local_world_size):
         spawn(config, local_rank, local_rank)
     return seen
@@ -516,7 +518,7 @@ def test_a_set_device_order_wins_over_the_pci_order(real_binding_spawn, monkeypa
     spawn = real_binding_spawn(make_worker_process)
     # After install, which clears the variable.
     monkeypatch.setenv("VLLM_TPU_DEVICE_ORDER", "3,2,1,0")
-    config = SimpleNamespace(parallel_config=_parallel_config(4))
+    config = SimpleNamespace(parallel_config=_parallel_config(4), additional_config={})
     for local_rank in range(4):
         spawn(config, local_rank, local_rank)
 
