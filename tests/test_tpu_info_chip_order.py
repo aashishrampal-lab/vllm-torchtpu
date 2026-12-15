@@ -144,6 +144,8 @@ def test_a_second_server_at_an_offset_takes_the_other_tray():
         {"position": 0, "slice_size": 8},
         # A position the host has no chip for.
         {"position": 9, "slice_size": 4},
+        # One chip: a TP1 engine, or a TP1 replica of dense data parallel.
+        {"position": 0, "slice_size": 1},
     ],
 )
 def test_the_native_binding_is_kept(kwargs):

@@ -324,6 +324,18 @@ def test_dense_dp_replicas_on_a_v6e_host_take_their_chips_in_pci_order(monkeypat
     assert _dense_dp_chips(dp_size=2, tp_size=4) == [[2, 1, 3, 0], [7, 5, 6, 4]]
 
 
+def test_dense_dp_replicas_of_one_chip_name_their_native_chip(monkeypatch):
+    """DP2 x TP1 on the 8-chip v6e host: a replica's slice is one chip, which
+    needs no ordering, so the replicas keep chips 0 and 1 and leave chip 2 to
+    a server placed there by chip index."""
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 0, 7, 5, 6, 4)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+
+    assert _dense_dp_chips(dp_size=2, tp_size=1) == [[0], [1]]
+
+
 def test_dense_dp_replicas_elsewhere_name_their_native_chip(monkeypatch):
     monkeypatch.setattr(tpu_info, "get_ordered_chip_ids", lambda: None)
 

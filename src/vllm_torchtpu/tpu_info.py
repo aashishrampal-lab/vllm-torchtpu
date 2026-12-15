@@ -248,16 +248,19 @@ def get_num_chips() -> int:
 # them a "2,2,1" slice, which libtpu can abort on at startup ("Check failed:
 # client_devices.size() >= num_addressable_devices").
 #
-# So when a slice has fewer chips than the host, its ranks take the chips in PCI
-# address order: sorted by (domain, bus, slot, function) and by nothing else.
-# The slice is a single engine's, or each replica's under dense data parallel;
-# worker/tpu_rank_binding.py resolves the chip for both. VLLM_TPU_DEVICE_ORDER,
-# when set, is used as given. This applies on v6e only, the generation the abort
-# is known on; other generations keep chip r.
+# So when a slice has several chips but fewer than the host, its ranks take the
+# chips in PCI address order: sorted by (domain, bus, slot, function) and by
+# nothing else. The slice is a single engine's, or each replica's under dense
+# data parallel; worker/tpu_rank_binding.py resolves the chip for both. A slice
+# of one chip keeps chip r: one chip is a slice whichever chip it is, and a
+# server placed by chip index (DEBUG_TPU_LOCAL_RANK_OFFSET) counts on it.
+# VLLM_TPU_DEVICE_ORDER, when set, is used as given. This applies on v6e only,
+# the generation the abort is known on; other generations keep chip r.
 
-# TODO: delete this rule (the PCI ordering here and
-# TpuWorkerBinding.chip in worker/tpu_rank_binding.py) once libtpu starts a
-# partial-host slice whatever the VFIO group numbering is.
+# TODO(https://github.com/vllm-project/vllm-torchtpu/issues/4657): this rule
+# works around a libtpu defect, and the fix belongs in libtpu. Delete it (the
+# PCI ordering here and TpuWorkerBinding.chip in worker/tpu_rank_binding.py)
+# once libtpu starts a partial-host slice whatever the VFIO group numbering is.
 
 # The chip generations whose partial-host engines take the PCI address order.
 _PCI_ORDERED_CHIP_VERSIONS = frozenset({pltpu.ChipVersion.TPU_V6E})
@@ -375,8 +378,9 @@ def pci_ordered_device(
 
     `position` is the chip a worker takes on this host by libtpu's index, and
     `slice_size` the number of this host's chips in the worker's slice. None,
-    which leaves the native binding alone, unless the slice has fewer chips
-    than a v6e host and the PCI address order differs from the index order.
+    which leaves the native binding alone, unless the slice has several chips
+    but fewer than a v6e host, and the PCI address order differs from the index
+    order.
     Which workers this applies to is decided by the caller
     (worker/tpu_rank_binding.py). `order` defaults to this host's.
     """
@@ -384,7 +388,8 @@ def pci_ordered_device(
         order = get_ordered_chip_ids()
     if order is None or list(order) == list(range(len(order))):
         return None
-    if slice_size >= len(order):
+    # One chip is a slice whichever chip it is, so it keeps its index.
+    if slice_size <= 1 or slice_size >= len(order):
         return None
     if not 0 <= position < len(order):
         return None

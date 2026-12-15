@@ -47,9 +47,9 @@ its ``Applied TPU patch: worker spawn env ...`` lines so a bad ordering is
 visible rather than silent; if one ever appears in the ring, the fix belongs in
 the PCP group's rank order, not here.
 
-One case does move chips under the ranks. When a slice has fewer chips than a
-v6e host -- a single engine's, or each replica's under dense data parallel --
-its ranks take the chips in PCI address order; see
+One case does move chips under the ranks. When a slice has several chips but
+fewer than a v6e host -- a single engine's, or each replica's under dense data
+parallel -- its ranks take the chips in PCI address order; see
 ``tpu_info.pci_ordered_device``. ``get_tpu_worker_binding`` resolves that chip
 into ``TpuWorkerBinding.chip``, and the spawn wrapper (single engine) and
 ``TPUWorker.init_device`` (dense data parallel) set ``TPU_VISIBLE_CHIPS`` from
