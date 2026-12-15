@@ -20,6 +20,7 @@ from typing import Any, cast
 
 import torch
 
+from vllm_torchtpu.kernels.ssd_scan.ssd3_fused_pallas import TPU_SSD3_BLOCK_LEN
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
     get_shared_mamba_jax_op,
@@ -32,12 +33,11 @@ from vllm_torchtpu.models.mamba.adapter.mamba_op_utils import (
 )
 from vllm_torchtpu.models.mamba.layers.mamba_mixer3 import MambaMixer3
 from vllm_torchtpu.models.mamba.ops.mamba_mixer3 import run_jax_mamba_mixer3
-from vllm_torchtpu.models.mamba.ops.mamba_utils import TPU_SSD_BLOCK_LEN
 
 
 @MambaMixer3.register_oot
 class VllmMambaMixer3(MambaMixer3):
-    """Out-of-tree TPU implementation of MambaMixer3 backed by JAX/Pallas."""
+    """Out-of-tree TPU implementation of MambaMixer3 backed by fused JAX/Pallas kernels."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -52,12 +52,12 @@ class VllmMambaMixer3(MambaMixer3):
             "MambaMixer3",
             cache_config=self.cache_config,
         )
-        if TPU_SSD_BLOCK_LEN % self.mimo_rank != 0:
+        if TPU_SSD3_BLOCK_LEN % self.mimo_rank != 0:
             raise ValueError(
-                f"TPU_SSD_BLOCK_LEN ({TPU_SSD_BLOCK_LEN}) must be divisible by "
+                f"TPU_SSD3_BLOCK_LEN ({TPU_SSD3_BLOCK_LEN}) must be divisible by "
                 f"mimo_rank ({self.mimo_rank})."
             )
-        chunk_size = TPU_SSD_BLOCK_LEN // self.mimo_rank
+        chunk_size = TPU_SSD3_BLOCK_LEN // self.mimo_rank
 
         apply_rms_norm = self._use_fused_jax_rms_norm()
         self._apply_py_norm = not apply_rms_norm

@@ -22,3 +22,10 @@ __all__ = [
     "chunk_scan_pallas",
     "chunk_state_pallas",
 ]
+
+from vllm_torchtpu.kernels.ssd_scan.ssd3_fused_pallas import (
+    TPU_SSD3_BLOCK_LEN as TPU_SSD3_BLOCK_LEN,
+    pack_ragged_ssd3_prefill as pack_ragged_ssd3_prefill,
+    ssd3_decode_inplace_pallas as ssd3_decode_inplace_pallas,
+    ssd3_fused_ragged_prefill_pallas as ssd3_fused_ragged_prefill_pallas,
+)

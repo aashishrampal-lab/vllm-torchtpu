@@ -52,7 +52,7 @@ from vllm_torchtpu.models.mamba.layers.mamba_mixer3 import (
 from vllm_torchtpu.models.mamba.ops.mamba_mixer3 import (
     _discretize_and_apply_rope,
 )
-from vllm_torchtpu.models.mamba.ops.mamba_utils import TPU_SSD_BLOCK_LEN
+from vllm_torchtpu.kernels.ssd_scan.ssd3_fused_pallas import TPU_SSD3_BLOCK_LEN
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -516,11 +516,11 @@ class TestVllmMambaMixer3:
         assert mock_jax_op.call_args_list[0].args[1].keywords["interpret"] is False
         assert (
             mock_jax_op.call_args_list[0].args[1].keywords["chunk_size"]
-            == TPU_SSD_BLOCK_LEN
+            == TPU_SSD3_BLOCK_LEN
         )
         assert (
             mock_jax_op.call_args_list[1].args[1].keywords["chunk_size"]
-            == TPU_SSD_BLOCK_LEN // 4
+            == TPU_SSD3_BLOCK_LEN // 4
         )
 
         fake_fn = fake_jax_op.register_fake.call_args_list[0].args[0]
