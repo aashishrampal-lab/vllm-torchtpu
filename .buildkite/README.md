@@ -75,7 +75,25 @@ and `vllm-torchtpu-nightly` are not created in Buildkite yet.
 `tests/` in CPU pods (with `JAX_PLATFORMS=cpu` so JAX does not look for a TPU).
 `pipeline_tests.yml` runs tests marked `tpu_test` (or `multichip`) on TPU v7x
 slices (1x1x1 and 2x2x1). PR steps exclude `nightly` tests; nightly steps
-include them. Both use the CI image built by `pipeline_build.yml`. On PR builds,
+include them. On PR builds, the tests under `tests/models/<model>/experimental/`
+(the Experimental tier, owned by its model-folder owners) are left out of the
+"Unit Tests - CPU (PR)", "Unit Tests - General (PR)" and "Unit Tests -
+Multichip (PR)" steps and run in steps of their own: "Unit Tests - Experimental
+Models - CPU (PR)", "Unit Tests - Experimental Models (PR)" and "Unit Tests -
+Experimental Models Multichip (PR)". `bootstrap.py` creates these steps only
+when a build's changes touch a file under
+`src/vllm_torchtpu/models/*/experimental/` or `tests/models/*/experimental/`.
+For a PR push, a `/ci run` build (judged by its PR's changes), a merge-queue
+build or a post-merge commit build whose changes touch neither, it sets
+`CI_EXPERIMENTAL_MODEL_TESTS=0`, which their `if` reads at upload. A build
+whose changes `bootstrap.py` cannot read runs them. Tests in other
+`experimental/` directories, such as `tests/kernels/experimental/` or
+`tests/experimental/`, are shared tests and stay in the blocking steps.
+They are `soft_fail`: a failure shows in the build but does
+not fail it, so it does not block other PRs. The nightly steps still run every
+test in `tests/`, experimental ones included, so a shared-code change that
+breaks an experimental test shows up there. Both use the CI image built by
+`pipeline_build.yml`. On PR builds,
 `bootstrap.py` uploads stage 0 (`pipeline_build.yml`, `pipeline_cpu.yml` and
 `pipeline_build_wheels.yml`) followed by a `wait` and an `upload-stages` step that
 uploads the TPU lanes (`tests`, `integration`, `verify`, plus `perf` with
@@ -278,8 +296,9 @@ On a plain PR build, `bootstrap.py` works out which of the PR TPU steps the
 change needs and can skip the rest. `scripts/select_pr_tests.py` makes the
 choice from the PR's changed files, using the rules in `ci_paths.yaml`:
 
-- `selectable_steps`: the PR TPU steps it may skip. Every other step always
-  runs.
+- `selectable_steps`: the PR TPU steps it may skip. Every other step runs,
+  except the experimental model-folder steps, which `bootstrap.py` leaves out
+  when `CI_EXPERIMENTAL_MODEL_TESTS=0` (no experimental model-folder change).
 - An integration script listed under `integration_scripts` needs only the
   steps that run it.
 - A docs file (`select_pr_tests.DOCS_RE`, the same pattern that makes
@@ -287,8 +306,10 @@ choice from the PR's changed files, using the rules in `ci_paths.yaml`:
   needs no TPU step.
 - A test file under `tests/` needs the two PR unit-test steps that collect it
   (`unit_tests_general_pr` and `unit_tests_multichip_pr`;
-  `test_speculative_decoding.py` maps to its own two steps). A test module
-  that other tests import from needs the full build.
+  `test_speculative_decoding.py` maps to its own two steps). A test file under
+  `tests/models/<model>/experimental/` needs no selectable step: those steps
+  leave it out, and the experimental model-folder steps that run it are not
+  selectable. A test module that other tests import from needs the full build.
 - Any other file, an empty diff, or a selector error runs every step.
 
 Skipped steps still show in the build, with a "Diff-aware selection" skip
