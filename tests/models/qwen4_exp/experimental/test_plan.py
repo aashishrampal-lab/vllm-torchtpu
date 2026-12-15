@@ -145,6 +145,60 @@ def test_compile_key_tells_profiles_apart(monkeypatch, unbound):
     assert len(set(keys)) == len(POINTS)
 
 
+def test_graph_neutral_shared_features_stay_out_of_the_compile_key(
+    monkeypatch, unbound
+):
+    import dataclasses
+    import hashlib
+    import json
+
+    from vllm_torchtpu import model_features
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    @dataclasses.dataclass(frozen=True)
+    class Features(model_features.SharedFeatures):
+        segment_tokenize: bool = dataclasses.field(
+            default=False, metadata=model_features.GRAPH_NEUTRAL
+        )
+        paw_skip_full: bool = False
+
+    monkeypatch.setattr(model_features, "SharedFeatures", Features)
+    monkeypatch.setattr(plan, "configure_kernels", lambda **kw: None)
+    # The factor `compute_tpu_compilation_hash` hashes once the runner
+    # registers `compile_key_factors` as this model's env_factors.
+    monkeypatch.setattr(
+        tpu_compiler, "_MODEL_ENV_FACTORS", {"qwen4_exp": plan.compile_key_factors}
+    )
+
+    def key():
+        factors = tpu_compiler._model_env_factors(None)
+        return hashlib.sha256(json.dumps(factors, sort_keys=True).encode()).digest()
+
+    default = key()
+    neutral = plan.SHARED_FEATURES["segment_tokenize"]
+    graph = plan.SHARED_FEATURES["paw_skip_full"]
+    assert neutral not in plan.compile_key_factors()["model_plan_features"]
+    with plan.override(**{neutral: not plan.value(neutral)}):
+        assert key() == default
+    with plan.override(**{graph: not plan.value(graph)}):
+        assert key() != default
+
+
+def test_shared_feature_plan_values_only_feed_shared_features():
+    # `compile_key_factors` may leave a graph-neutral field's plan feature out
+    # only because no model code reads it: it only turns on the shared field.
+    names = re.compile(
+        r"\b(?:" + "|".join(map(re.escape, plan.SHARED_FEATURES.values())) + r")\b"
+    )
+    readers = [
+        path.relative_to(E).as_posix()
+        for path in sorted(E.rglob("*.py"))
+        if path.name not in ("plan.py", "variants.py", "profiles.py")
+        and names.search(path.read_text())
+    ]
+    assert not readers
+
+
 def test_configure_kernels_hands_each_module_its_features(monkeypatch, unbound):
     received = {}
     module = types.ModuleType("fake_kernel")
