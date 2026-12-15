@@ -34,16 +34,21 @@ from vllm_torchtpu.kernels.flash_attention.tuned_params import (
 _VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 
 
-def _qkv(num_heads: int, seq_len: int, head_dim: int):
-    qkv = jax.ShapeDtypeStruct((1, num_heads, seq_len, head_dim), jnp.bfloat16)
-    segment = jax.ShapeDtypeStruct((1, seq_len), jnp.int32)
+def _qkv(num_heads: int, seq_len: int, head_dim: int, batch_size: int = 1):
+    qkv = jax.ShapeDtypeStruct((batch_size, num_heads, seq_len, head_dim), jnp.bfloat16)
+    segment = jax.ShapeDtypeStruct((batch_size, seq_len), jnp.int32)
     return qkv, SegmentIds(q=segment, kv=segment)
 
 
 def _tuning_params(
-    num_heads: int, seq_len: int, head_dim: int, *, has_segment_ids: bool = True
+    num_heads: int,
+    seq_len: int,
+    head_dim: int,
+    *,
+    has_segment_ids: bool = True,
+    batch_size: int = 1,
 ) -> TunableParams | None:
-    qkv, _ = _qkv(num_heads, seq_len, head_dim)
+    qkv, _ = _qkv(num_heads, seq_len, head_dim, batch_size)
     key = make_tuning_key(
         qkv,
         qkv,
@@ -67,9 +72,11 @@ def test_tuned_entries_use_valid_blocks() -> None:
 def test_tuning_table_has_requested_vision_grids() -> None:
     kimi_seq_lens = (256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 67328)
     qwen_seq_lens = (256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536)
-    expected = {(12, 128, seq_len) for seq_len in kimi_seq_lens} | {
-        (16, 80, seq_len) for seq_len in qwen_seq_lens
-    }
+    expected = (
+        {(12, 128, seq_len) for seq_len in kimi_seq_lens}
+        | {(16, 80, seq_len) for seq_len in qwen_seq_lens}
+        | {(16, 72, 2560)}
+    )
     actual = {
         (key.num_heads, key.head_dim, key.q_seq_len) for key in tuned_params_mapping
     }
@@ -95,6 +102,15 @@ def test_representative_vision_tuning(
     num_heads: int, seq_len: int, head_dim: int, expected: TunableParams
 ) -> None:
     assert _tuning_params(num_heads, seq_len, head_dim) == expected
+
+
+def test_batched_vision_tuning() -> None:
+    assert _tuning_params(16, 2560, 72, batch_size=8) == TunableParams(
+        640, 2560, 512, 1
+    )
+    # The batch size is part of the key: other batch sizes use the fallback.
+    assert _tuning_params(16, 2560, 72) is None
+    assert _tuning_params(16, 2560, 72, batch_size=4) is None
 
 
 def test_tuning_lookup_requires_exact_setup() -> None:

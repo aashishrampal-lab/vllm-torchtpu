@@ -47,10 +47,12 @@ class TunableParams:
     block_b: int
 
 
-def _vision_tuning_key(*, num_heads: int, seq_len: int, head_dim: int) -> TuningKey:
+def _vision_tuning_key(
+    *, num_heads: int, seq_len: int, head_dim: int, batch_size: int = 1
+) -> TuningKey:
     return TuningKey(
         device_kind="TPU7x",
-        batch_size=1,
+        batch_size=batch_size,
         num_heads=num_heads,
         q_seq_len=seq_len,
         kv_seq_len=seq_len,
@@ -127,6 +129,12 @@ tuned_params_mapping: dict[TuningKey, TunableParams] = {
     _vision_tuning_key(num_heads=16, seq_len=65_536, head_dim=80): TunableParams(
         512, 16_384, 512, 1
     ),
+    # Batched vision attention: 8 sequences of 2,560 tokens (for example 8
+    # images of 2,520 patches, padded to a multiple of 128), 16 heads of 72.
+    # Same block sizes as tpu-inference's tuned table for this shape.
+    _vision_tuning_key(
+        num_heads=16, seq_len=2_560, head_dim=72, batch_size=8
+    ): TunableParams(640, 2_560, 512, 1),
 }
 
 
