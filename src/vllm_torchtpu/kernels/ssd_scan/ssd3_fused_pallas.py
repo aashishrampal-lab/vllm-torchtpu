@@ -1,0 +1,1918 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Fused TPU Pallas kernels for Mamba-3 (SISO & MIMO) decode and ragged prefill.
+
+Provides two Mosaic TPU kernels that replace the four-stage hybrid SSD scan and
+serial state gather/scatter while matching stock ``float32`` /
+``jax.lax.Precision.HIGHEST`` contraction precision:
+
+1. ``ssd3_decode_inplace_pallas``:
+   Cross-sequence double-buffered HBM-DMA Pallas kernel for 1-token decode
+   sequences (pure decode and decode rows inside mixed batches). Updates
+   ``recurrent_state`` in-place via ``input_output_aliases`` without allocating
+   intermediate ``(k_cap, H, P, N)`` HBM tensors, exploits RoPE orthogonality
+   (``q_rot @ s_new``) to fold the trapezoidal diagonal into one readout, and
+   skips inactive padding rows via a dynamic grid bound.
+
+2. ``ssd3_fused_ragged_prefill_pallas``:
+   Single-kernel fused trapezoidal SSD-3 prefill kernel operating on a
+   sublane-aligned ragged token stream with a dynamic active-chunk grid
+   ``(num_hg, max(1, num_active_chunks))``. Keeps the ``float32`` recurrent
+   state resident in VMEM across chunks, fuses the trapezoidal diagonal,
+   ``D``-skip, and (for MIMO) ``silu(z * mimo_z) * mimo_o`` gating inside VMEM,
+   and writes final per-sequence states directly into ``recurrent_state``
+   in-place.
+"""
+
+from __future__ import annotations
+
+from typing import Any, NamedTuple, cast
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.math_utils import largest_divisor
+
+# Native 128-lane TPU MXU block length for fused SSD-3 prefill
+# (`block_len = chunk_size * mimo_rank`: Q=128 for SISO, Q=32 for MIMO R=4).
+TPU_SSD3_BLOCK_LEN = 128
+
+# Fallback TPU VMEM parameters used only in `interpret=True` mode on CPU hosts.
+_INTERPRET_DEFAULT_VMEM_BYTES = 16 * 1024 * 1024
+_INTERPRET_DEFAULT_SUBLANES = 8
+_INTERPRET_DEFAULT_LANES = 128
+_F32_BYTES = 4
+_SCOPED_VMEM_FRACTION = 0.80
+_PREFILL_VMEM_BUDGET_FRACTION = 0.65
+_DECODE_MAX_HEAD_BLOCK = 32
+_PREFILL_MAX_HEAD_BLOCK = 8
+_DECAY_LOG_MIN = -100.0
+# Native Mosaic TPU floating-point dtypes supported by these Pallas kernels
+# (float16 / fp8 / integer dtypes fail Mosaic TPU vector load/pack lowering).
+_SUPPORTED_TPU_DTYPES = frozenset({jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)})
+
+
+def _is_supported_tpu_dtype(dtype: jax.typing.DTypeLike) -> bool:
+    """Return whether ``dtype`` is natively supported by these Mosaic TPU kernels."""
+    return jnp.dtype(dtype) in _SUPPORTED_TPU_DTYPES
+
+
+class PackedSSD3Prefill(NamedTuple):
+    """Sublane-aligned ragged prefill buffers and per-chunk descriptors.
+
+    ``chunk_tok_start`` entries must be multiples of the TPU sublane count (8)
+    within ``[0, T_pad - chunk_size]``. ``chunk_valid_len`` specifies the
+    number of valid tokens in ``[0, chunk_size]`` for each chunk so padded tail
+    slots (which may overlap adjacent tightly packed sequences) are zero-masked
+    before any contraction.
+    """
+
+    v_packed: jax.Array  # (H, T_pad, P)
+    B_packed: jax.Array  # (H, T_pad * R, N)
+    C_packed: jax.Array  # (H, T_pad * R, N)
+    adt_c: jax.Array  # (max_chunks, H, block_len) fp32
+    w_c: jax.Array  # (max_chunks, H, block_len) fp32
+    gamma_c: jax.Array  # (max_chunks, H, block_len) fp32
+    z_packed: jax.Array | None  # (H, T_pad, P) for MIMO else None
+    chunk_tok_start: jax.Array  # (max_chunks,) int32, multiple of tok_align
+    chunk_is_start: jax.Array  # (max_chunks,) int32
+    chunk_has_init: jax.Array  # (max_chunks,) int32
+    chunk_init_idx: jax.Array  # (max_chunks,) int32
+    chunk_out_slot: jax.Array  # (max_chunks,) int32
+    num_active_chunks: jax.Array  # () int32
+    active_prefill_seq: jax.Array  # (num_seqs,) bool
+    valid_prefill_tok: jax.Array  # (num_tokens,) bool
+    tok_c: jax.Array  # (num_tokens,) int32
+    tok_l: jax.Array  # (num_tokens,) int32
+    chunk_valid_len: jax.Array | None = None  # (max_chunks,) int32 in [0, chunk_size]
+
+
+def _get_tpu_vmem_geometry(
+    *,
+    interpret: bool,
+) -> tuple[int, int, int, int | None] | None:
+    """Return ``(vmem_capacity_bytes, num_sublanes, num_lanes, vmem_limit)``.
+
+    Returns ``None`` when ``not interpret`` and no TPU device or TPU
+    ``AbstractMesh`` is active.
+    """
+    if interpret:
+        return (
+            _INTERPRET_DEFAULT_VMEM_BYTES,
+            _INTERPRET_DEFAULT_SUBLANES,
+            _INTERPRET_DEFAULT_LANES,
+            None,
+        )
+    try:
+        tpu_info = pltpu.get_tpu_info()
+    except ValueError:
+        return None
+    vmem_capacity_bytes = int(tpu_info.vmem_capacity_bytes)
+    num_sublanes = int(tpu_info.num_sublanes)
+    num_lanes = int(tpu_info.num_lanes)
+    vmem_limit_bytes = int(_SCOPED_VMEM_FRACTION * vmem_capacity_bytes)
+    return vmem_capacity_bytes, num_sublanes, num_lanes, vmem_limit_bytes
+
+
+def _aligned_vmem_tile_bytes(
+    lead_dim: int,
+    rows: int,
+    cols: int,
+    elem_bytes: int,
+    num_sublanes: int,
+    num_lanes: int,
+) -> int:
+    """Byte footprint of a 3D VMEM block padded to ``(num_sublanes, num_lanes)``."""
+    aligned_rows = ((rows + num_sublanes - 1) // num_sublanes) * num_sublanes
+    aligned_cols = ((cols + num_lanes - 1) // num_lanes) * num_lanes
+    return lead_dim * aligned_rows * aligned_cols * elem_bytes
+
+
+def _round_up(value: int, alignment: int) -> int:
+    return ((value + alignment - 1) // alignment) * alignment
+
+
+def _select_decode_head_block(
+    num_heads: int,
+    head_dim: int,
+    d_state: int,
+    mimo_rank: int,
+    *,
+    input_dtype: jax.typing.DTypeLike,
+    rec_dtype: jax.typing.DTypeLike,
+    vmem_capacity_bytes: int,
+    num_sublanes: int,
+    num_lanes: int,
+) -> int | None:
+    """Return a VMEM-safe ``head_block`` dividing ``num_heads``, or ``None``."""
+    vmem_budget_bytes = vmem_capacity_bytes // 2
+    rec_bytes = jnp.dtype(rec_dtype).itemsize
+    in_bytes = jnp.dtype(input_dtype).itemsize
+    r_pad = _round_up(mimo_rank, num_sublanes) if mimo_rank > 1 else 1
+
+    # Double-buffered HBM read + write state scratch (`2 + 2` buffers) plus
+    # working f32 state intermediates (`s_raw`, `s_aug`, `s_new`).
+    state_scratch_bytes = 4 * _aligned_vmem_tile_bytes(
+        1, head_dim, d_state, rec_bytes, num_sublanes, num_lanes
+    )
+    state_work_bytes = 3 * _aligned_vmem_tile_bytes(
+        1, head_dim, d_state, _F32_BYTES, num_sublanes, num_lanes
+    )
+    # Double-buffered block-spec inputs/output per head.
+    io_bytes = 2 * (
+        _aligned_vmem_tile_bytes(1, r_pad, head_dim, in_bytes, num_sublanes, num_lanes)
+        + 2
+        * _aligned_vmem_tile_bytes(1, r_pad, d_state, in_bytes, num_sublanes, num_lanes)
+        + _aligned_vmem_tile_bytes(
+            1, r_pad, head_dim, _F32_BYTES, num_sublanes, num_lanes
+        )
+        + _aligned_vmem_tile_bytes(
+            1, r_pad, d_state, _F32_BYTES, num_sublanes, num_lanes
+        )
+        + _aligned_vmem_tile_bytes(
+            1, r_pad, head_dim, _F32_BYTES, num_sublanes, num_lanes
+        )
+        + _aligned_vmem_tile_bytes(
+            1, 1, num_sublanes, _F32_BYTES, num_sublanes, num_lanes
+        )
+    )
+    per_head_bytes = state_scratch_bytes + state_work_bytes + io_bytes
+    max_head_block = vmem_budget_bytes // per_head_bytes
+    if max_head_block < 1:
+        return None
+    return largest_divisor(num_heads, min(_DECODE_MAX_HEAD_BLOCK, max_head_block))
+
+
+def _estimate_prefill_vmem_bytes(
+    head_block: int,
+    head_dim: int,
+    d_state: int,
+    chunk_size: int,
+    mimo_rank: int,
+    *,
+    is_mimo: bool,
+    input_dtype: jax.typing.DTypeLike,
+    rec_dtype: jax.typing.DTypeLike,
+    num_sublanes: int,
+    num_lanes: int,
+) -> int:
+    """Estimate peak VMEM bytes for one ``ssd3_fused_ragged_prefill_pallas`` step.
+
+    Models all persistent explicit ``scratch_shapes`` and pipelined
+    ``BlockSpec`` buffers plus the peak simultaneously live ``float32`` /
+    ``int32`` working intermediates across the three execution phases of
+    ``_run_chunk``:
+
+    1. Stream masking and intra-chunk ``(block_len, block_len)`` contractions
+       (``b_rot``, ``c_rot``, MXU ``Precision.HIGHEST`` operand splits / iota
+       masks, ``cb``, ``da_diff``, ``strict_decay``, ``decay_mat``, ``intra_k``,
+       ``x``, ``y_intra``, and MIMO ``e_tok_t``).
+    2. State update contribution ``bx_dec`` and inter-chunk readout ``y_inter``
+       (``bx_dec``, ``s``, ``b_rot``/``c_rot``, ``b_dec``/``c_dec``, ``x``,
+       ``y_intra``, ``y_inter``, ``y_tot``, and MIMO ``e_tok_t``).
+    3. Final state update ``s_new`` and output/MIMO gating (``s``, ``bx_dec``,
+       ``s_new`` — 3 live ``float32`` working states alongside persistent
+       ``s_ref`` and optional ``s_out_buf`` — plus MIMO gating intermediates).
+    """
+    rec_bytes = jnp.dtype(rec_dtype).itemsize
+    in_bytes = jnp.dtype(input_dtype).itemsize
+    block_len = chunk_size * mimo_rank
+    need_rec_cast = jnp.dtype(rec_dtype) != jnp.float32
+
+    # Persistent explicit scratch_shapes: s_ref, optional s_out_buf,
+    # v_buf / y_buf / optional z_buf, b_buf / c_buf.
+    state_f32_bytes = _aligned_vmem_tile_bytes(
+        head_block, head_dim, d_state, _F32_BYTES, num_sublanes, num_lanes
+    )
+    state_cast_bytes = (
+        _aligned_vmem_tile_bytes(
+            head_block, head_dim, d_state, rec_bytes, num_sublanes, num_lanes
+        )
+        if need_rec_cast
+        else 0
+    )
+    v_count = 3 if is_mimo else 2
+    dma_stream_bytes = v_count * _aligned_vmem_tile_bytes(
+        head_block, chunk_size, head_dim, in_bytes, num_sublanes, num_lanes
+    ) + 2 * _aligned_vmem_tile_bytes(
+        head_block, block_len, d_state, in_bytes, num_sublanes, num_lanes
+    )
+    # Persistent 2D BlockSpecs: double-buffered (adt, w, gamma) of shape
+    # (head_block, block_len) + single-buffered D of shape (head_block, head_dim).
+    scalar_bytes = 2 * 3 * _aligned_vmem_tile_bytes(
+        1, head_block, block_len, _F32_BYTES, num_sublanes, num_lanes
+    ) + _aligned_vmem_tile_bytes(
+        1, head_block, head_dim, _F32_BYTES, num_sublanes, num_lanes
+    )
+    # Single-buffered MIMO projection BlockSpecs (mx_ref, mo_ref, mz_ref).
+    lp_f32_bytes = _aligned_vmem_tile_bytes(
+        head_block, block_len, head_dim, _F32_BYTES, num_sublanes, num_lanes
+    )
+    mimo_spec_bytes = 3 * lp_f32_bytes if is_mimo else 0
+    persistent_bytes = (
+        state_f32_bytes
+        + state_cast_bytes
+        + dma_stream_bytes
+        + scalar_bytes
+        + mimo_spec_bytes
+    )
+
+    # Working float32 / int32 SSA tile footprints per execution phase.
+    ln_f32_bytes = _aligned_vmem_tile_bytes(
+        head_block, block_len, d_state, _F32_BYTES, num_sublanes, num_lanes
+    )
+    ll_f32_bytes = _aligned_vmem_tile_bytes(
+        head_block, block_len, block_len, _F32_BYTES, num_sublanes, num_lanes
+    )
+    qp_f32_bytes = _aligned_vmem_tile_bytes(
+        head_block, chunk_size, head_dim, _F32_BYTES, num_sublanes, num_lanes
+    )
+    lq_f32_bytes = (
+        _aligned_vmem_tile_bytes(
+            head_block, block_len, chunk_size, _F32_BYTES, num_sublanes, num_lanes
+        )
+        if (is_mimo and mimo_rank > 1)
+        else 0
+    )
+    ql_f32_bytes = (
+        _aligned_vmem_tile_bytes(
+            head_block, chunk_size, block_len, _F32_BYTES, num_sublanes, num_lanes
+        )
+        if (is_mimo and mimo_rank > 1)
+        else 0
+    )
+
+    # Phase 1: stream unpack/mask + intra-chunk (block_len, block_len) matmuls.
+    phase_intra_bytes = (
+        5 * ln_f32_bytes + 5 * ll_f32_bytes + 2 * lp_f32_bytes + lq_f32_bytes
+    )
+    # Phase 2: bx_dec + inter-chunk readout y_inter + y_tot.
+    phase_inter_bytes = (
+        2 * state_f32_bytes + 4 * ln_f32_bytes + 4 * lp_f32_bytes + lq_f32_bytes
+    )
+    # Phase 3: MIMO/output gating + s_new = s * decay + bx_dec (3 live f32 states).
+    if is_mimo and mimo_rank > 1:
+        gate_work_bytes = (
+            3 * lp_f32_bytes + 2 * qp_f32_bytes + lq_f32_bytes + ql_f32_bytes
+        )
+    elif is_mimo:
+        gate_work_bytes = 3 * qp_f32_bytes
+    else:
+        gate_work_bytes = qp_f32_bytes
+    phase_state_bytes = 3 * state_f32_bytes + gate_work_bytes
+
+    return persistent_bytes + max(
+        phase_intra_bytes, phase_inter_bytes, phase_state_bytes
+    )
+
+
+def _select_prefill_head_block(
+    num_heads: int,
+    head_dim: int,
+    d_state: int,
+    chunk_size: int,
+    mimo_rank: int,
+    *,
+    is_mimo: bool | None = None,
+    input_dtype: jax.typing.DTypeLike,
+    rec_dtype: jax.typing.DTypeLike,
+    vmem_capacity_bytes: int,
+    num_sublanes: int,
+    num_lanes: int,
+) -> int | None:
+    """Return a VMEM-safe ``head_block`` dividing ``num_heads``, or ``None``."""
+    resolved_is_mimo = mimo_rank > 1 if is_mimo is None else is_mimo
+    if (
+        min(num_heads, head_dim, d_state, chunk_size, mimo_rank) <= 0
+        or vmem_capacity_bytes <= 0
+        or (not resolved_is_mimo and mimo_rank != 1)
+    ):
+        return None
+    vmem_budget_bytes = int(_PREFILL_VMEM_BUDGET_FRACTION * vmem_capacity_bytes)
+    for head_block in range(min(_PREFILL_MAX_HEAD_BLOCK, num_heads), 0, -1):
+        if num_heads % head_block != 0:
+            continue
+        est_bytes = _estimate_prefill_vmem_bytes(
+            head_block,
+            head_dim,
+            d_state,
+            chunk_size,
+            mimo_rank,
+            is_mimo=resolved_is_mimo,
+            input_dtype=input_dtype,
+            rec_dtype=rec_dtype,
+            num_sublanes=num_sublanes,
+            num_lanes=num_lanes,
+        )
+        if est_bytes <= vmem_budget_bytes:
+            return head_block
+    return None
+
+
+def is_supported_by_ssd3_decode_pallas(
+    *,
+    num_heads: int,
+    head_dim: int,
+    d_state: int,
+    mimo_rank: int = 1,
+    input_dtype: jax.typing.DTypeLike = jnp.float32,
+    rec_dtype: jax.typing.DTypeLike = jnp.float32,
+    interpret: bool = False,
+) -> bool:
+    """Return whether ``ssd3_decode_inplace_pallas`` supports these shapes on TPU."""
+    if (
+        interpret
+        or min(num_heads, head_dim, d_state, mimo_rank) <= 0
+        or not (
+            _is_supported_tpu_dtype(input_dtype) and _is_supported_tpu_dtype(rec_dtype)
+        )
+    ):
+        return False
+    geom = _get_tpu_vmem_geometry(interpret=False)
+    if geom is None:
+        return False
+    vmem_capacity_bytes, num_sublanes, num_lanes, _ = geom
+    if d_state % num_lanes != 0 or head_dim % num_sublanes != 0:
+        return False
+    head_block = _select_decode_head_block(
+        num_heads,
+        head_dim,
+        d_state,
+        mimo_rank,
+        input_dtype=input_dtype,
+        rec_dtype=rec_dtype,
+        vmem_capacity_bytes=vmem_capacity_bytes,
+        num_sublanes=num_sublanes,
+        num_lanes=num_lanes,
+    )
+    return head_block is not None
+
+
+def is_supported_by_ssd3_prefill_pallas(
+    *,
+    num_heads: int,
+    head_dim: int,
+    d_state: int,
+    chunk_size: int,
+    mimo_rank: int = 1,
+    is_mimo: bool | None = None,
+    input_dtype: jax.typing.DTypeLike = jnp.float32,
+    rec_dtype: jax.typing.DTypeLike = jnp.float32,
+    interpret: bool = False,
+) -> bool:
+    """Return whether ``ssd3_fused_ragged_prefill_pallas`` supports these shapes."""
+    resolved_is_mimo = mimo_rank > 1 if is_mimo is None else is_mimo
+    if (
+        interpret
+        or min(num_heads, head_dim, d_state, chunk_size, mimo_rank) <= 0
+        or (not resolved_is_mimo and mimo_rank != 1)
+        or not (
+            _is_supported_tpu_dtype(input_dtype) and _is_supported_tpu_dtype(rec_dtype)
+        )
+    ):
+        return False
+    geom = _get_tpu_vmem_geometry(interpret=False)
+    if geom is None:
+        return False
+    vmem_capacity_bytes, num_sublanes, num_lanes, _ = geom
+    block_len = chunk_size * mimo_rank
+    if (
+        d_state % num_lanes != 0
+        or head_dim % num_sublanes != 0
+        or chunk_size % num_sublanes != 0
+        or block_len % num_sublanes != 0
+    ):
+        return False
+    head_block = _select_prefill_head_block(
+        num_heads,
+        head_dim,
+        d_state,
+        chunk_size,
+        mimo_rank,
+        is_mimo=resolved_is_mimo,
+        input_dtype=input_dtype,
+        rec_dtype=rec_dtype,
+        vmem_capacity_bytes=vmem_capacity_bytes,
+        num_sublanes=num_sublanes,
+        num_lanes=num_lanes,
+    )
+    return head_block is not None
+
+
+def is_supported_by_ssd3_fused_pallas(
+    *,
+    num_heads: int,
+    head_dim: int,
+    d_state: int,
+    chunk_size: int,
+    mimo_rank: int = 1,
+    is_mimo: bool | None = None,
+    input_dtype: jax.typing.DTypeLike = jnp.float32,
+    rec_dtype: jax.typing.DTypeLike = jnp.float32,
+    interpret: bool = False,
+) -> bool:
+    """Return whether both fused SSD-3 decode and prefill Pallas kernels apply."""
+    return is_supported_by_ssd3_decode_pallas(
+        num_heads=num_heads,
+        head_dim=head_dim,
+        d_state=d_state,
+        mimo_rank=mimo_rank,
+        input_dtype=input_dtype,
+        rec_dtype=rec_dtype,
+        interpret=interpret,
+    ) and is_supported_by_ssd3_prefill_pallas(
+        num_heads=num_heads,
+        head_dim=head_dim,
+        d_state=d_state,
+        chunk_size=chunk_size,
+        mimo_rank=mimo_rank,
+        is_mimo=is_mimo,
+        input_dtype=input_dtype,
+        rec_dtype=rec_dtype,
+        interpret=interpret,
+    )
+
+
+def _validate_decode_inputs(
+    recurrent_state: jax.Array,
+    X_0: jax.Array,
+    k_rot_0: jax.Array,
+    q_rot_0: jax.Array,
+    prev_x_0: jax.Array,
+    prev_k_0: jax.Array,
+    exp_adt_0: jax.Array,
+    gamma_0: jax.Array,
+    beta_0: jax.Array,
+    compact_slots: jax.Array,
+    compact_valid_slot: jax.Array,
+    valid_init_compact: jax.Array,
+    compact_is_decode: jax.Array,
+) -> tuple[int, int, int, int, int]:
+    if X_0.ndim != 4 or min(X_0.shape) <= 0:
+        raise ValueError(f"Expected positive 4D X_0 (k_cap, H, R, P), got {X_0.shape}.")
+    k_cap, num_heads, mimo_rank, head_dim = X_0.shape
+    if (
+        k_rot_0.ndim != 4
+        or k_rot_0.shape[:3] != (k_cap, num_heads, mimo_rank)
+        or k_rot_0.shape[3] <= 0
+    ):
+        raise ValueError(
+            "Expected positive 4D k_rot_0 "
+            f"({k_cap}, {num_heads}, {mimo_rank}, N), got {k_rot_0.shape}."
+        )
+    d_state = k_rot_0.shape[3]
+    if q_rot_0.shape != (k_cap, num_heads, mimo_rank, d_state):
+        raise ValueError(
+            f"Expected q_rot_0 shape {(k_cap, num_heads, mimo_rank, d_state)}, "
+            f"got {q_rot_0.shape}."
+        )
+    if prev_x_0.shape != X_0.shape:
+        raise ValueError(f"Expected prev_x_0 shape {X_0.shape}, got {prev_x_0.shape}.")
+    if prev_k_0.shape != k_rot_0.shape:
+        raise ValueError(
+            f"Expected prev_k_0 shape {k_rot_0.shape}, got {prev_k_0.shape}."
+        )
+    if (
+        recurrent_state.ndim != 4
+        or recurrent_state.shape[0] <= 0
+        or recurrent_state.shape[1:] != (num_heads, head_dim, d_state)
+    ):
+        raise ValueError(
+            "Expected recurrent_state shape "
+            f"(num_slots, {num_heads}, {head_dim}, {d_state}) with "
+            f"num_slots > 0, got {recurrent_state.shape}."
+        )
+    for name, arr in (
+        ("exp_adt_0", exp_adt_0),
+        ("gamma_0", gamma_0),
+        ("beta_0", beta_0),
+    ):
+        if arr.shape != (k_cap, num_heads):
+            raise ValueError(
+                f"Expected {name} shape {(k_cap, num_heads)}, got {arr.shape}."
+            )
+    for name, arr in (
+        ("compact_slots", compact_slots),
+        ("compact_valid_slot", compact_valid_slot),
+        ("valid_init_compact", valid_init_compact),
+        ("compact_is_decode", compact_is_decode),
+    ):
+        if arr.shape != (k_cap,):
+            raise ValueError(f"Expected {name} shape {(k_cap,)}, got {arr.shape}.")
+    return k_cap, num_heads, mimo_rank, head_dim, d_state
+
+
+def ssd3_decode_inplace_pallas(
+    recurrent_state: jax.Array,
+    X_0: jax.Array,
+    k_rot_0: jax.Array,
+    q_rot_0: jax.Array,
+    prev_x_0: jax.Array,
+    prev_k_0: jax.Array,
+    exp_adt_0: jax.Array,
+    gamma_0: jax.Array,
+    beta_0: jax.Array,
+    compact_slots: jax.Array,
+    compact_valid_slot: jax.Array,
+    valid_init_compact: jax.Array,
+    compact_is_decode: jax.Array,
+    num_active: jax.Array,
+    *,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Fused in-place double-buffered TPU Pallas kernel for 1-token Mamba-3 decode.
+
+    Computes for every active decode row ``s`` (``s < num_active`` and
+    ``compact_is_decode[s]``) using ``float32`` / ``Precision.HIGHEST``
+    contractions:
+      - ``s_aug = rec[slot] + beta_0 * outer(prev_x_0, prev_k_0)`` when
+        ``valid_init`` is True, else ``0``
+      - ``s_new = s_aug * exp_adt_0 + gamma_0 * outer(X_0, k_rot_0)``
+      - ``y_total = q_rot_0 @ s_new`` (includes trapezoidal diagonal via RoPE
+        orthogonality)
+      - ``rec[slot] = s_new`` in-place when ``compact_valid_slot[s]`` is True
+
+    Active rows in ``compact_slots`` must refer to distinct cache slots.
+    Falls back to an exact pure-JAX ``float32`` reference when ``interpret=True``
+    or when shapes fall outside the TPU Mosaic alignment/VMEM envelope.
+
+    Args:
+      recurrent_state: ``(num_slots, H, P, N)`` state cache (updated in-place).
+      X_0: ``(k_cap, H, R, P)`` normalized 4D decode input (``R=1`` for SISO).
+      k_rot_0: ``(k_cap, H, R, N)`` rotated unscaled key.
+      q_rot_0: ``(k_cap, H, R, N)`` rotated query.
+      prev_x_0: ``(k_cap, H, R, P)`` previous-token ``X`` from ``aux_state``.
+      prev_k_0: ``(k_cap, H, R, N)`` previous-token ``k_rot`` from ``aux_state``.
+      exp_adt_0: ``(k_cap, H)`` precomputed ``exp(A * dt)`` in ``float32``.
+      gamma_0: ``(k_cap, H)`` trapezoidal ``dt * trap`` in ``float32``.
+      beta_0: ``(k_cap, H)`` trapezoidal ``dt * (1 - trap)`` in ``float32``.
+      compact_slots: ``(k_cap,)`` cache slot indices.
+      compact_valid_slot: ``(k_cap,)`` boolean mask for writable slots.
+      valid_init_compact: ``(k_cap,)`` boolean mask for slots carrying prior state.
+      compact_is_decode: ``(k_cap,)`` boolean mask for 1-token decode rows.
+      num_active: scalar ``int32`` count of non-empty sequences in compact order.
+      interpret: Whether running in host interpret mode (CPU tests).
+
+    Returns:
+      ``(updated_recurrent_state, Y_1tok_with_diag)`` where ``Y_1tok_with_diag``
+      has shape ``(k_cap, H, R, P)`` in ``float32`` with inactive rows zeroed.
+    """
+    k_cap, H, R, P, N = _validate_decode_inputs(
+        recurrent_state,
+        X_0,
+        k_rot_0,
+        q_rot_0,
+        prev_x_0,
+        prev_k_0,
+        exp_adt_0,
+        gamma_0,
+        beta_0,
+        compact_slots,
+        compact_valid_slot,
+        valid_init_compact,
+        compact_is_decode,
+    )
+    rec_dtype = recurrent_state.dtype
+    num_slots = recurrent_state.shape[0]
+    in_arrays = (X_0, k_rot_0, q_rot_0)
+    all_in_dtypes_supported = all(_is_supported_tpu_dtype(a.dtype) for a in in_arrays)
+    vmem_in_dtype = (
+        jnp.float32
+        if any(jnp.dtype(a.dtype) == jnp.float32 for a in in_arrays)
+        else X_0.dtype
+    )
+
+    if not all_in_dtypes_supported or not is_supported_by_ssd3_decode_pallas(
+        num_heads=H,
+        head_dim=P,
+        d_state=N,
+        mimo_rank=R,
+        input_dtype=vmem_in_dtype,
+        rec_dtype=rec_dtype,
+        interpret=interpret,
+    ):
+        return _ssd3_decode_inplace_reference(
+            recurrent_state,
+            X_0,
+            k_rot_0,
+            q_rot_0,
+            prev_x_0,
+            prev_k_0,
+            exp_adt_0,
+            gamma_0,
+            beta_0,
+            compact_slots,
+            compact_valid_slot,
+            valid_init_compact,
+            compact_is_decode,
+            num_active,
+        )
+
+    geom = _get_tpu_vmem_geometry(interpret=False)
+    assert geom is not None
+    vmem_capacity_bytes, num_sublanes, num_lanes, vmem_limit_bytes = geom
+    hg = _select_decode_head_block(
+        H,
+        P,
+        N,
+        R,
+        input_dtype=vmem_in_dtype,
+        rec_dtype=rec_dtype,
+        vmem_capacity_bytes=vmem_capacity_bytes,
+        num_sublanes=num_sublanes,
+        num_lanes=num_lanes,
+    )
+    assert hg is not None
+    num_hg = H // hg
+    use_mxu = R > 1
+    r_pad = _round_up(R, num_sublanes) if use_mxu else R
+
+    def _pack_r(arr: jax.Array) -> jax.Array:
+        if r_pad != R:
+            arr = jnp.pad(arr, ((0, 0), (0, 0), (0, r_pad - R), (0, 0)))
+        return jnp.swapaxes(
+            arr.reshape(k_cap, num_hg, hg, r_pad, arr.shape[-1]), 0, 1
+        ).reshape(num_hg, k_cap, hg * r_pad, arr.shape[-1])
+
+    x_in = _pack_r(X_0)
+    k_in = _pack_r(k_rot_0)
+    q_in = _pack_r(q_rot_0)
+    px_in = _pack_r(prev_x_0.astype(jnp.float32))
+    pk_in = _pack_r(prev_k_0.astype(jnp.float32))
+
+    scalars = jnp.zeros((k_cap, H, num_sublanes), dtype=jnp.float32)
+    scalars = scalars.at[:, :, 0].set(exp_adt_0.astype(jnp.float32))
+    scalars = scalars.at[:, :, 1].set(gamma_0.astype(jnp.float32))
+    scalars = scalars.at[:, :, 2].set(beta_0.astype(jnp.float32))
+    scalars_in = jnp.swapaxes(scalars.reshape(k_cap, num_hg, hg, num_sublanes), 0, 1)
+
+    in_bounds_slot = (compact_slots >= 0) & (compact_slots < num_slots)
+    slots_i32 = jnp.clip(compact_slots.astype(jnp.int32), 0, num_slots - 1)
+    valid_slot_i32 = (compact_valid_slot & in_bounds_slot).astype(jnp.int32)
+    valid_init_i32 = (valid_init_compact & in_bounds_slot).astype(jnp.int32)
+    is_dec_i32 = compact_is_decode.astype(jnp.int32)
+    clamped_num_active = jnp.clip(num_active.astype(jnp.int32), 0, k_cap)
+    num_act_1d = jnp.reshape(clamped_num_active, (1,))
+
+    def kernel(
+        slots_ref,
+        valid_slot_ref,
+        valid_init_ref,
+        is_dec_ref,
+        num_act_ref,
+        rec_hbm_ref,
+        x_ref,
+        k_ref,
+        q_ref,
+        px_ref,
+        pk_ref,
+        sc_ref,
+        rec_out_hbm_ref,
+        y_out_ref,
+        s_read_buf,
+        s_write_buf,
+        read_sems,
+        write_sems,
+    ):
+        del rec_hbm_ref  # Aliased in-place with rec_out_hbm_ref.
+        g_i = pl.program_id(0)
+        seq_i = pl.program_id(1)
+        n_act = num_act_ref[0]
+        h_off = g_i * hg
+
+        cur = seq_i & 1
+        nxt = (seq_i + 1) & 1
+
+        @pl.when(seq_i == 0)
+        def _prefetch_0():
+            r0 = (n_act > 0) & (is_dec_ref[0] != 0) & (valid_init_ref[0] != 0)
+
+            @pl.when(r0)
+            def _s0():
+                pltpu.make_async_copy(
+                    rec_out_hbm_ref.at[slots_ref[0], pl.ds(h_off, hg)],
+                    s_read_buf.at[0],
+                    read_sems.at[0],
+                ).start()
+
+        @pl.when((seq_i + 1) < n_act)
+        def _prefetch_nxt():
+            rn = (is_dec_ref[seq_i + 1] != 0) & (valid_init_ref[seq_i + 1] != 0)
+
+            @pl.when(rn)
+            def _sn():
+                pltpu.make_async_copy(
+                    rec_out_hbm_ref.at[slots_ref[seq_i + 1], pl.ds(h_off, hg)],
+                    s_read_buf.at[nxt],
+                    read_sems.at[nxt],
+                ).start()
+
+        # Drain the write from seq_i - 2 unconditionally on active steps so
+        # every start() pairs 1-to-1 with wait() even across mixed batches.
+        @pl.when(seq_i >= 2)
+        def _wait_w2():
+            w2 = (is_dec_ref[seq_i - 2] != 0) & (valid_slot_ref[seq_i - 2] != 0)
+
+            @pl.when(w2)
+            def _ww2():
+                pltpu.make_async_copy(
+                    s_write_buf.at[cur],
+                    rec_out_hbm_ref.at[slots_ref[seq_i - 2], pl.ds(h_off, hg)],
+                    write_sems.at[cur],
+                ).wait()
+
+        do_compute = (seq_i < n_act) & (is_dec_ref[seq_i] != 0)
+        do_read = do_compute & (valid_init_ref[seq_i] != 0)
+        do_write = do_compute & (valid_slot_ref[seq_i] != 0)
+        slot = slots_ref[seq_i]
+
+        @pl.when(do_read)
+        def _wait_cur():
+            pltpu.make_async_copy(
+                rec_out_hbm_ref.at[slot, pl.ds(h_off, hg)],
+                s_read_buf.at[cur],
+                read_sems.at[cur],
+            ).wait()
+
+        @pl.when(~do_compute)
+        def _zero_y():
+            y_out_ref[...] = jnp.zeros_like(y_out_ref[...])
+
+        @pl.when(do_compute)
+        def _compute():
+            sc_g = sc_ref[...]
+            exp_adt_g = sc_g[:, 0]
+            gamma_g = sc_g[:, 1]
+            beta_g = sc_g[:, 2]
+            s_raw = s_read_buf[cur].astype(jnp.float32)
+
+            if use_mxu:
+                xr = x_ref[...].reshape(hg, r_pad, P).astype(jnp.float32)
+                kr = k_ref[...].reshape(hg, r_pad, N).astype(jnp.float32)
+                qr = q_ref[...].reshape(hg, r_pad, N).astype(jnp.float32)
+                pxr = px_ref[...].reshape(hg, r_pad, P).astype(jnp.float32)
+                pkr = pk_ref[...].reshape(hg, r_pad, N).astype(jnp.float32)
+
+                trap = jax.lax.dot_general(
+                    pxr,
+                    pkr,
+                    (((1,), (1,)), ((0,), (0,))),
+                    precision=jax.lax.Precision.HIGHEST,
+                    preferred_element_type=jnp.float32,
+                )
+                s_aug = jnp.where(
+                    do_read,
+                    s_raw + trap * beta_g[:, None, None],
+                    jnp.zeros((hg, P, N), dtype=jnp.float32),
+                )
+                kv = jax.lax.dot_general(
+                    xr,
+                    kr,
+                    (((1,), (1,)), ((0,), (0,))),
+                    precision=jax.lax.Precision.HIGHEST,
+                    preferred_element_type=jnp.float32,
+                )
+                s_new = s_aug * exp_adt_g[:, None, None] + kv * gamma_g[:, None, None]
+                yg = jax.lax.dot_general(
+                    qr,
+                    s_new,
+                    (((2,), (2,)), ((0,), (0,))),
+                    precision=jax.lax.Precision.HIGHEST,
+                    preferred_element_type=jnp.float32,
+                ).reshape(hg * r_pad, P)
+            else:
+                xg = x_ref[...].astype(jnp.float32)
+                kg = k_ref[...].astype(jnp.float32)
+                qg = q_ref[...].astype(jnp.float32)
+                pxg = px_ref[...].astype(jnp.float32)
+                pkg = pk_ref[...].astype(jnp.float32)
+
+                trap = pxg[:, :, None] * pkg[:, None, :] * beta_g[:, None, None]
+                s_aug = jnp.where(
+                    do_read,
+                    s_raw + trap,
+                    jnp.zeros((hg, P, N), dtype=jnp.float32),
+                )
+                s_new = (
+                    s_aug * exp_adt_g[:, None, None]
+                    + xg[:, :, None] * kg[:, None, :] * gamma_g[:, None, None]
+                )
+                yg = jnp.sum(s_new * qg[:, None, :], axis=-1)
+
+            y_out_ref[...] = yg
+            s_write_buf[cur] = s_new.astype(rec_dtype)
+
+            @pl.when(do_write)
+            def _start_wcur():
+                pltpu.make_async_copy(
+                    s_write_buf.at[cur],
+                    rec_out_hbm_ref.at[slot, pl.ds(h_off, hg)],
+                    write_sems.at[cur],
+                ).start()
+
+        last_iter = seq_i == (jnp.maximum(n_act, jnp.int32(1)) - 1)
+
+        @pl.when(last_iter)
+        def _drain_writes():
+            @pl.when(seq_i >= 1)
+            def _drain_prev():
+                wp = (
+                    ((seq_i - 1) < n_act)
+                    & (is_dec_ref[seq_i - 1] != 0)
+                    & (valid_slot_ref[seq_i - 1] != 0)
+                )
+
+                @pl.when(wp)
+                def _dwp():
+                    pltpu.make_async_copy(
+                        s_write_buf.at[nxt],
+                        rec_out_hbm_ref.at[slots_ref[seq_i - 1], pl.ds(h_off, hg)],
+                        write_sems.at[nxt],
+                    ).wait()
+
+            @pl.when(do_write)
+            def _drain_cur():
+                pltpu.make_async_copy(
+                    s_write_buf.at[cur],
+                    rec_out_hbm_ref.at[slot, pl.ds(h_off, hg)],
+                    write_sems.at[cur],
+                ).wait()
+
+    grid_seqs = jnp.maximum(num_act_1d[0], jnp.int32(1))
+    hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+
+    rec_out, y_out = cast(
+        tuple[jax.Array, jax.Array],
+        pl.pallas_call(
+            kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=5,
+                in_specs=[
+                    hbm_spec,
+                    pl.BlockSpec(
+                        (None, None, hg * r_pad, P),
+                        lambda g, s, *_: (g, s, 0, 0),
+                    ),
+                    pl.BlockSpec(
+                        (None, None, hg * r_pad, N),
+                        lambda g, s, *_: (g, s, 0, 0),
+                    ),
+                    pl.BlockSpec(
+                        (None, None, hg * r_pad, N),
+                        lambda g, s, *_: (g, s, 0, 0),
+                    ),
+                    pl.BlockSpec(
+                        (None, None, hg * r_pad, P),
+                        lambda g, s, *_: (g, s, 0, 0),
+                    ),
+                    pl.BlockSpec(
+                        (None, None, hg * r_pad, N),
+                        lambda g, s, *_: (g, s, 0, 0),
+                    ),
+                    pl.BlockSpec(
+                        (None, None, hg, num_sublanes),
+                        lambda g, s, *_: (g, s, 0, 0),
+                    ),
+                ],
+                out_specs=[
+                    hbm_spec,
+                    pl.BlockSpec(
+                        (None, None, hg * r_pad, P),
+                        lambda g, s, *_: (g, s, 0, 0),
+                    ),
+                ],
+                scratch_shapes=[
+                    pltpu.VMEM((2, hg, P, N), rec_dtype),
+                    pltpu.VMEM((2, hg, P, N), rec_dtype),
+                    pltpu.SemaphoreType.DMA((2,)),
+                    pltpu.SemaphoreType.DMA((2,)),
+                ],
+                grid=(num_hg, grid_seqs),
+            ),
+            out_shape=[
+                jax.ShapeDtypeStruct(recurrent_state.shape, rec_dtype),
+                jax.ShapeDtypeStruct((num_hg, k_cap, hg * r_pad, P), jnp.float32),
+            ],
+            input_output_aliases={5: 0},
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel", "arbitrary"),
+                vmem_limit_bytes=vmem_limit_bytes,
+                disable_bounds_checks=True,
+            ),
+            name="ssd3_decode_inplace_pallas",
+        )(
+            slots_i32,
+            valid_slot_i32,
+            valid_init_i32,
+            is_dec_i32,
+            num_act_1d,
+            recurrent_state,
+            x_in,
+            k_in,
+            q_in,
+            px_in,
+            pk_in,
+            scalars_in,
+        ),
+    )
+    y_reshaped = jnp.swapaxes(y_out, 0, 1).reshape(k_cap, H, r_pad, P)[:, :, :R, :]
+    active_row_mask = jnp.arange(k_cap, dtype=jnp.int32) < clamped_num_active
+    y_masked = jnp.where(active_row_mask[:, None, None, None], y_reshaped, 0.0)
+    return rec_out, y_masked
+
+
+def _ssd3_decode_inplace_reference(
+    recurrent_state: jax.Array,
+    X_0: jax.Array,
+    k_rot_0: jax.Array,
+    q_rot_0: jax.Array,
+    prev_x_0: jax.Array,
+    prev_k_0: jax.Array,
+    exp_adt_0: jax.Array,
+    gamma_0: jax.Array,
+    beta_0: jax.Array,
+    compact_slots: jax.Array,
+    compact_valid_slot: jax.Array,
+    valid_init_compact: jax.Array,
+    compact_is_decode: jax.Array,
+    num_active: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Pure-JAX float32 reference matching ``ssd3_decode_inplace_pallas``."""
+    k_cap = X_0.shape[0]
+    num_slots = recurrent_state.shape[0]
+    clamped_active = jnp.clip(num_active.astype(jnp.int32), 0, k_cap)
+    active_rows = jnp.arange(k_cap, dtype=jnp.int32) < clamped_active
+    in_bounds = (compact_slots >= 0) & (compact_slots < num_slots)
+    safe_slots = jnp.clip(compact_slots.astype(jnp.int32), 0, num_slots - 1)
+
+    do_compute = active_rows & compact_is_decode
+    do_read = do_compute & valid_init_compact & in_bounds
+    do_write = do_compute & compact_valid_slot & in_bounds
+
+    init_s = jnp.where(
+        do_read[:, None, None, None],
+        recurrent_state[safe_slots].astype(jnp.float32),
+        0.0,
+    )
+    trap = (
+        jnp.einsum(
+            "shrp,shrn->shpn",
+            prev_x_0.astype(jnp.float32),
+            prev_k_0.astype(jnp.float32),
+            precision=jax.lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )
+        * beta_0.astype(jnp.float32)[:, :, None, None]
+    )
+    s_aug = jnp.where(do_read[:, None, None, None], init_s + trap, 0.0)
+    kv = (
+        jnp.einsum(
+            "shrp,shrn->shpn",
+            X_0.astype(jnp.float32),
+            k_rot_0.astype(jnp.float32),
+            precision=jax.lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )
+        * gamma_0.astype(jnp.float32)[:, :, None, None]
+    )
+    s_new = s_aug * exp_adt_0.astype(jnp.float32)[:, :, None, None] + kv
+    y_total = jnp.einsum(
+        "shrn,shpn->shrp",
+        q_rot_0.astype(jnp.float32),
+        s_new,
+        precision=jax.lax.Precision.HIGHEST,
+        preferred_element_type=jnp.float32,
+    )
+    y_total = jnp.where(do_compute[:, None, None, None], y_total, 0.0)
+
+    scatter_slots = jnp.where(do_write, safe_slots, num_slots)
+    updated_rec = recurrent_state.at[scatter_slots].set(
+        s_new.astype(recurrent_state.dtype), mode="drop"
+    )
+    return updated_rec, y_total
+
+
+def _validate_prefill_inputs(
+    packed: PackedSSD3Prefill,
+    D_param: jax.Array,
+    mimo_x: jax.Array | None,
+    mimo_o: jax.Array | None,
+    mimo_z: jax.Array | None,
+    init_h_per_seq: jax.Array,
+    recurrent_state: jax.Array,
+    *,
+    chunk_size: int,
+    mimo_rank: int,
+    is_mimo: bool | None = None,
+) -> tuple[int, int, int, int, int, bool]:
+    if chunk_size <= 0 or mimo_rank <= 0:
+        raise ValueError(
+            "Expected positive chunk_size and mimo_rank, got "
+            f"chunk_size={chunk_size}, mimo_rank={mimo_rank}."
+        )
+    if packed.v_packed.ndim != 3 or min(packed.v_packed.shape) <= 0:
+        raise ValueError(
+            "Expected positive 3D packed.v_packed (H, T_pad, P), "
+            f"got {packed.v_packed.shape}."
+        )
+    H, t_pad, P = packed.v_packed.shape
+    if t_pad < chunk_size:
+        raise ValueError(
+            f"Expected packed.v_packed length t_pad ({t_pad}) >= chunk_size "
+            f"({chunk_size})."
+        )
+    if (
+        packed.B_packed.ndim != 3
+        or packed.B_packed.shape[:2] != (H, t_pad * mimo_rank)
+        or packed.B_packed.shape[2] <= 0
+    ):
+        raise ValueError(
+            f"Expected packed.B_packed shape ({H}, {t_pad * mimo_rank}, N), "
+            f"got {packed.B_packed.shape}."
+        )
+    N = packed.B_packed.shape[2]
+    if packed.C_packed.shape != packed.B_packed.shape:
+        raise ValueError(
+            f"Expected packed.C_packed shape {packed.B_packed.shape}, "
+            f"got {packed.C_packed.shape}."
+        )
+    block_len = chunk_size * mimo_rank
+    max_chunks = packed.chunk_tok_start.shape[0]
+    if packed.chunk_tok_start.ndim != 1 or max_chunks <= 0:
+        raise ValueError(
+            f"Expected positive 1D chunk_tok_start, got {packed.chunk_tok_start.shape}."
+        )
+    for name, arr in (
+        ("chunk_is_start", packed.chunk_is_start),
+        ("chunk_has_init", packed.chunk_has_init),
+        ("chunk_init_idx", packed.chunk_init_idx),
+        ("chunk_out_slot", packed.chunk_out_slot),
+    ):
+        if arr.shape != (max_chunks,):
+            raise ValueError(
+                f"Expected packed.{name} shape {(max_chunks,)}, got {arr.shape}."
+            )
+    if packed.chunk_valid_len is not None and packed.chunk_valid_len.shape != (
+        max_chunks,
+    ):
+        raise ValueError(
+            f"Expected packed.chunk_valid_len shape {(max_chunks,)}, "
+            f"got {packed.chunk_valid_len.shape}."
+        )
+    for name, arr in (
+        ("adt_c", packed.adt_c),
+        ("w_c", packed.w_c),
+        ("gamma_c", packed.gamma_c),
+    ):
+        if arr.shape != (max_chunks, H, block_len):
+            raise ValueError(
+                f"Expected packed.{name} shape {(max_chunks, H, block_len)}, "
+                f"got {arr.shape}."
+            )
+    if D_param.shape != (H,):
+        raise ValueError(f"Expected D_param shape {(H,)}, got {D_param.shape}.")
+    if (
+        init_h_per_seq.ndim != 4
+        or init_h_per_seq.shape[0] <= 0
+        or init_h_per_seq.shape[1:] != (H, P, N)
+    ):
+        raise ValueError(
+            f"Expected init_h_per_seq shape (max_init, {H}, {P}, {N}), "
+            f"got {init_h_per_seq.shape}."
+        )
+    if (
+        recurrent_state.ndim != 4
+        or recurrent_state.shape[0] <= 0
+        or recurrent_state.shape[1:] != (H, P, N)
+    ):
+        raise ValueError(
+            f"Expected recurrent_state shape (num_slots, {H}, {P}, {N}), "
+            f"got {recurrent_state.shape}."
+        )
+    has_any_mimo_arg = any(
+        arg is not None for arg in (packed.z_packed, mimo_x, mimo_o, mimo_z)
+    )
+    resolved_is_mimo = (
+        (mimo_rank > 1 or has_any_mimo_arg) if is_mimo is None else is_mimo
+    )
+    if not resolved_is_mimo:
+        if mimo_rank != 1:
+            raise ValueError(
+                f"Expected mimo_rank=1 when is_mimo=False, got mimo_rank={mimo_rank}."
+            )
+        if has_any_mimo_arg:
+            raise ValueError(
+                "Expected packed.z_packed, mimo_x, mimo_o, and mimo_z to be None "
+                "when is_mimo=False."
+            )
+    else:
+        if packed.z_packed is None or packed.z_packed.shape != (H, t_pad, P):
+            raise ValueError(
+                f"Expected packed.z_packed shape {(H, t_pad, P)} when is_mimo=True."
+            )
+        for name, arr in (("mimo_x", mimo_x), ("mimo_o", mimo_o), ("mimo_z", mimo_z)):
+            if arr is None or arr.shape != (H, mimo_rank, P):
+                raise ValueError(
+                    f"Expected {name} shape {(H, mimo_rank, P)} when is_mimo=True."
+                )
+    return H, P, N, block_len, max_chunks, resolved_is_mimo
+
+
+def ssd3_fused_ragged_prefill_pallas(
+    packed: PackedSSD3Prefill,
+    D_param: jax.Array,
+    mimo_x: jax.Array | None,
+    mimo_o: jax.Array | None,
+    mimo_z: jax.Array | None,
+    init_h_per_seq: jax.Array,
+    recurrent_state: jax.Array,
+    *,
+    chunk_size: int,
+    mimo_rank: int,
+    is_mimo: bool | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Single-kernel fused trapezoidal SSD-3 prefill kernel over active chunks.
+
+    All contractions run in ``float32`` at ``jax.lax.Precision.HIGHEST`` to
+    match stock SSD-3 numerics. Chunks ``[0, packed.num_active_chunks)`` in
+    ``Y_out_chunks`` contain the computed outputs; inactive trailing chunks
+    ``>= packed.num_active_chunks`` are not written by the Pallas grid.
+
+    Set ``is_mimo=True`` to apply ``mimo_x``/``mimo_o``/``mimo_z`` and
+    ``packed.z_packed`` gating (including rank-1 MIMO layers with
+    ``mimo_rank=1``). When ``is_mimo`` is omitted (``None``), MIMO mode is
+    inferred if ``mimo_rank > 1`` or any MIMO tensor is supplied.
+
+    Returns:
+      ``(Y_out_chunks, updated_recurrent_state)`` where ``Y_out_chunks`` has
+      shape ``(max_chunks, H, chunk_size, P)`` in ``packed.v_packed.dtype`` and
+      already includes the trapezoidal diagonal, ``D`` skip, and (for MIMO)
+      ``silu(z * mimo_z) * mimo_o`` rank reduction.
+    """
+    H, P, N, block_len, max_chunks, resolved_is_mimo = _validate_prefill_inputs(
+        packed,
+        D_param,
+        mimo_x,
+        mimo_o,
+        mimo_z,
+        init_h_per_seq,
+        recurrent_state,
+        chunk_size=chunk_size,
+        mimo_rank=mimo_rank,
+        is_mimo=is_mimo,
+    )
+    R = mimo_rank
+    t_pad = packed.v_packed.shape[1]
+    rec_dtype = recurrent_state.dtype
+    in_dtype = packed.v_packed.dtype
+    num_slots = recurrent_state.shape[0]
+    max_init = init_h_per_seq.shape[0]
+
+    stream_arrays = [packed.v_packed, packed.B_packed, packed.C_packed]
+    if resolved_is_mimo:
+        assert packed.z_packed is not None
+        stream_arrays.append(packed.z_packed)
+    all_stream_dtypes_supported = all(
+        _is_supported_tpu_dtype(a.dtype) for a in stream_arrays
+    )
+    vmem_in_dtype = (
+        jnp.float32
+        if any(jnp.dtype(a.dtype) == jnp.float32 for a in stream_arrays)
+        else in_dtype
+    )
+
+    if not all_stream_dtypes_supported or not is_supported_by_ssd3_prefill_pallas(
+        num_heads=H,
+        head_dim=P,
+        d_state=N,
+        chunk_size=chunk_size,
+        mimo_rank=R,
+        is_mimo=resolved_is_mimo,
+        input_dtype=vmem_in_dtype,
+        rec_dtype=rec_dtype,
+        interpret=interpret,
+    ):
+        return _ssd3_fused_ragged_prefill_reference(
+            packed,
+            D_param,
+            mimo_x,
+            mimo_o,
+            mimo_z,
+            init_h_per_seq,
+            recurrent_state,
+            chunk_size=chunk_size,
+            mimo_rank=R,
+            is_mimo=resolved_is_mimo,
+        )
+
+    geom = _get_tpu_vmem_geometry(interpret=False)
+    assert geom is not None
+    vmem_capacity_bytes, num_sublanes, num_lanes, vmem_limit_bytes = geom
+    hg = _select_prefill_head_block(
+        H,
+        P,
+        N,
+        chunk_size,
+        R,
+        is_mimo=resolved_is_mimo,
+        input_dtype=vmem_in_dtype,
+        rec_dtype=rec_dtype,
+        vmem_capacity_bytes=vmem_capacity_bytes,
+        num_sublanes=num_sublanes,
+        num_lanes=num_lanes,
+    )
+    assert hg is not None
+    num_hg = H // hg
+
+    adt_t = packed.adt_c.astype(jnp.float32).reshape(max_chunks, num_hg, hg, block_len)
+    w_t = packed.w_c.astype(jnp.float32).reshape(max_chunks, num_hg, hg, block_len)
+    gamma_t = packed.gamma_c.astype(jnp.float32).reshape(
+        max_chunks, num_hg, hg, block_len
+    )
+    d_t = jnp.broadcast_to(
+        D_param.reshape(num_hg, hg, 1).astype(jnp.float32),
+        (num_hg, hg, P),
+    )
+    init_h_f32 = init_h_per_seq.astype(jnp.float32)
+
+    # Clamp all HBM DMA indices before entering `disable_bounds_checks=True`.
+    max_t0_sub = (t_pad - chunk_size) // num_sublanes
+    tok_start_div_sub = jnp.clip(
+        packed.chunk_tok_start.astype(jnp.int32) // num_sublanes,
+        0,
+        max_t0_sub,
+    )
+    is_start_i32 = (packed.chunk_is_start != 0).astype(jnp.int32)
+    raw_init_idx = packed.chunk_init_idx.astype(jnp.int32)
+    init_in_bounds = (raw_init_idx >= 0) & (raw_init_idx < max_init)
+    init_idx_i32 = jnp.clip(raw_init_idx, 0, max_init - 1)
+    has_init_i32 = ((packed.chunk_has_init != 0) & init_in_bounds).astype(jnp.int32)
+    raw_out_slot = packed.chunk_out_slot.astype(jnp.int32)
+    out_slot_valid = (raw_out_slot >= 0) & (raw_out_slot < num_slots)
+    out_slot_i32 = jnp.where(out_slot_valid, raw_out_slot, jnp.int32(-1))
+    if packed.chunk_valid_len is None:
+        valid_len_i32 = jnp.full((max_chunks,), chunk_size, dtype=jnp.int32)
+    else:
+        valid_len_i32 = jnp.clip(
+            packed.chunk_valid_len.astype(jnp.int32), 0, chunk_size
+        )
+    num_act_1d = jnp.reshape(
+        jnp.clip(packed.num_active_chunks.astype(jnp.int32), 0, max_chunks), (1,)
+    )
+    need_rec_cast = jnp.dtype(rec_dtype) != jnp.float32
+
+    hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+    buf1 = pl.Buffered(buffer_count=1)
+
+    in_specs: list[pl.BlockSpec] = [
+        hbm_spec,  # 7: v_packed
+        hbm_spec,  # 8: B_packed
+        hbm_spec,  # 9: C_packed
+        hbm_spec,  # 10: init_h_per_seq
+        hbm_spec,  # 11: recurrent_state (aliased to output 1)
+        pl.BlockSpec((None, None, hg, block_len), lambda g, c, *_: (c, g, 0, 0)),
+        pl.BlockSpec((None, None, hg, block_len), lambda g, c, *_: (c, g, 0, 0)),
+        pl.BlockSpec((None, None, hg, block_len), lambda g, c, *_: (c, g, 0, 0)),
+        pl.BlockSpec((None, hg, P), lambda g, c, *_: (g, 0, 0), pipeline_mode=buf1),
+    ]
+    call_args: list[jax.Array] = [
+        tok_start_div_sub,
+        is_start_i32,
+        has_init_i32,
+        init_idx_i32,
+        out_slot_i32,
+        valid_len_i32,
+        num_act_1d,
+        packed.v_packed,
+        packed.B_packed,
+        packed.C_packed,
+        init_h_f32,
+        recurrent_state,
+        adt_t,
+        w_t,
+        gamma_t,
+        d_t,
+    ]
+    if resolved_is_mimo:
+        assert packed.z_packed is not None
+        assert mimo_x is not None and mimo_o is not None and mimo_z is not None
+        mx_t = (
+            jnp.broadcast_to(mimo_x[:, None, :, :], (H, chunk_size, R, P))
+            .reshape(num_hg, hg, block_len, P)
+            .astype(jnp.float32)
+        )
+        mo_t = (
+            jnp.broadcast_to(mimo_o[:, None, :, :], (H, chunk_size, R, P))
+            .reshape(num_hg, hg, block_len, P)
+            .astype(jnp.float32)
+        )
+        mz_t = (
+            jnp.broadcast_to(mimo_z[:, None, :, :], (H, chunk_size, R, P))
+            .reshape(num_hg, hg, block_len, P)
+            .astype(jnp.float32)
+        )
+        mimo_spec = pl.BlockSpec(
+            (None, hg, block_len, P),
+            lambda g, c, *_: (g, 0, 0, 0),
+            pipeline_mode=buf1,
+        )
+        in_specs.extend([hbm_spec, mimo_spec, mimo_spec, mimo_spec])
+        call_args.extend([packed.z_packed, mx_t, mo_t, mz_t])
+
+    num_sems = 6 if resolved_is_mimo else 5
+    scratch_shapes: list[Any] = [
+        pltpu.VMEM((hg, P, N), jnp.float32),
+        pltpu.VMEM((hg, chunk_size, P), in_dtype),
+        pltpu.VMEM((hg, block_len, N), packed.B_packed.dtype),
+        pltpu.VMEM((hg, block_len, N), packed.C_packed.dtype),
+        pltpu.VMEM((hg, chunk_size, P), in_dtype),
+        pltpu.SemaphoreType.DMA((num_sems,)),
+    ]
+    if resolved_is_mimo:
+        assert packed.z_packed is not None
+        scratch_shapes.append(pltpu.VMEM((hg, chunk_size, P), packed.z_packed.dtype))
+    if need_rec_cast:
+        scratch_shapes.append(pltpu.VMEM((hg, P, N), rec_dtype))
+
+    def kernel(*refs):
+        idx = 0
+        tok_start_ref = refs[idx]
+        is_start_ref = refs[idx + 1]
+        has_init_ref = refs[idx + 2]
+        init_idx_ref = refs[idx + 3]
+        out_slot_ref = refs[idx + 4]
+        valid_len_ref = refs[idx + 5]
+        num_act_ref = refs[idx + 6]
+        idx += 7
+
+        v_hbm_ref = refs[idx]
+        b_hbm_ref = refs[idx + 1]
+        c_hbm_ref = refs[idx + 2]
+        init_h_hbm_ref = refs[idx + 3]
+        # refs[idx + 4] is rec_hbm_ref, aliased in-place with rec_out_hbm_ref.
+        adt_ref = refs[idx + 5]
+        w_ref = refs[idx + 6]
+        gamma_ref = refs[idx + 7]
+        d_ref = refs[idx + 8]
+        idx += 9
+
+        z_hbm_ref = mx_ref = mo_ref = mz_ref = None
+        if resolved_is_mimo:
+            z_hbm_ref = refs[idx]
+            mx_ref = refs[idx + 1]
+            mo_ref = refs[idx + 2]
+            mz_ref = refs[idx + 3]
+            idx += 4
+
+        y_out_hbm_ref = refs[idx]
+        rec_out_hbm_ref = refs[idx + 1]
+        idx += 2
+
+        s_ref = refs[idx]
+        v_buf = refs[idx + 1]
+        b_buf = refs[idx + 2]
+        c_buf = refs[idx + 3]
+        y_buf = refs[idx + 4]
+        sems = refs[idx + 5]
+        idx += 6
+
+        z_buf = None
+        if resolved_is_mimo:
+            z_buf = refs[idx]
+            idx += 1
+        s_out_buf = refs[idx] if need_rec_cast else None
+
+        g_i = pl.program_id(0)
+        c_i = pl.program_id(1)
+        h_off = g_i * hg
+
+        @pl.when(c_i < num_act_ref[0])
+        def _run_chunk():
+            t0_sub = jnp.minimum(
+                jnp.maximum(tok_start_ref[c_i], jnp.int32(0)), jnp.int32(max_t0_sub)
+            )
+            t0 = t0_sub * num_sublanes
+            t0_r = t0_sub * (num_sublanes * R)
+            is_start = is_start_ref[c_i] != 0
+            raw_init_c = init_idx_ref[c_i]
+            init_valid = (raw_init_c >= 0) & (raw_init_c < max_init)
+            safe_init_idx = jnp.minimum(
+                jnp.maximum(raw_init_c, jnp.int32(0)), jnp.int32(max_init - 1)
+            )
+            do_init_read = is_start & (has_init_ref[c_i] != 0) & init_valid
+            # Always initialize VMEM carry scratch on chunk 0 (even if
+            # chunk_is_start[0] == 0) so stale VMEM from earlier head groups or
+            # kernel calls is never read.
+            do_zero_init = (is_start | (c_i == 0)) & (~do_init_read)
+            out_slot = out_slot_ref[c_i]
+            do_save = (out_slot >= 0) & (out_slot < num_slots)
+            safe_out_slot = jnp.minimum(
+                jnp.maximum(out_slot, jnp.int32(0)), jnp.int32(num_slots - 1)
+            )
+
+            c_v = pltpu.make_async_copy(
+                v_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0, chunk_size)],
+                v_buf,
+                sems.at[0],
+            )
+            c_b = pltpu.make_async_copy(
+                b_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0_r, block_len)],
+                b_buf,
+                sems.at[1],
+            )
+            c_c = pltpu.make_async_copy(
+                c_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0_r, block_len)],
+                c_buf,
+                sems.at[2],
+            )
+            c_v.start()
+            c_b.start()
+            c_c.start()
+
+            c_z = None
+            if resolved_is_mimo:
+                assert z_hbm_ref is not None and z_buf is not None
+                c_z = pltpu.make_async_copy(
+                    z_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0, chunk_size)],
+                    z_buf,
+                    sems.at[5],
+                )
+                c_z.start()
+
+            @pl.when(do_init_read)
+            def _load_init():
+                c_init = pltpu.make_async_copy(
+                    init_h_hbm_ref.at[safe_init_idx, pl.ds(h_off, hg)],
+                    s_ref,
+                    sems.at[3],
+                )
+                c_init.start()
+                c_init.wait()
+
+            @pl.when(do_zero_init)
+            def _zero_init():
+                s_ref[...] = jnp.zeros((hg, P, N), dtype=jnp.float32)
+
+            c_v.wait()
+            c_b.wait()
+            c_c.wait()
+            if c_z is not None:
+                c_z.wait()
+
+            # Zero-mask invalid tail/adjacent-request rows with `jnp.where`
+            # before any matmul so `0.0 * Inf/NaN` from co-batched sequences
+            # packed within the same `[t0, t0 + chunk_size)` DMA window cannot
+            # contaminate valid outputs or recurrent states.
+            valid_len = jnp.minimum(
+                jnp.maximum(valid_len_ref[c_i], jnp.int32(0)), jnp.int32(chunk_size)
+            )
+            valid_bl_len = valid_len * R
+            valid_q_3d = (
+                jax.lax.broadcasted_iota(jnp.int32, (hg, chunk_size, P), 1) < valid_len
+            )
+            valid_bl_2d = (
+                jax.lax.broadcasted_iota(jnp.int32, (hg, block_len), 1) < valid_bl_len
+            )
+            valid_bl_n = (
+                jax.lax.broadcasted_iota(jnp.int32, (hg, block_len, N), 1)
+                < valid_bl_len
+            )
+
+            adt_bl = jnp.where(valid_bl_2d, adt_ref[...].astype(jnp.float32), 0.0)
+            w_bl = jnp.where(valid_bl_2d, w_ref[...].astype(jnp.float32), 0.0)
+            gamma_bl = jnp.where(valid_bl_2d, gamma_ref[...].astype(jnp.float32), 0.0)
+
+            v_q = jnp.where(valid_q_3d, v_buf[...].astype(jnp.float32), 0.0)
+            b_rot = jnp.where(valid_bl_n, b_buf[...].astype(jnp.float32), 0.0)
+            c_rot = jnp.where(valid_bl_n, c_buf[...].astype(jnp.float32), 0.0)
+
+            tok_idx = jnp.arange(block_len, dtype=jnp.int32) // R
+            e_tok_t = None
+            valid_bl_p = None
+            if resolved_is_mimo:
+                assert mx_ref is not None
+                if R > 1:
+                    valid_bl_p = (
+                        jax.lax.broadcasted_iota(jnp.int32, (hg, block_len, P), 1)
+                        < valid_bl_len
+                    )
+                    tok_q = jnp.arange(chunk_size, dtype=jnp.int32)
+                    e_tok_t = jnp.broadcast_to(
+                        (tok_idx[:, None] == tok_q[None, :]).astype(jnp.float32)[
+                            None, :, :
+                        ],
+                        (hg, block_len, chunk_size),
+                    )
+                    v_exp = jax.lax.dot_general(
+                        e_tok_t,
+                        v_q,
+                        (((2,), (1,)), ((0,), (0,))),
+                        precision=jax.lax.Precision.HIGHEST,
+                        preferred_element_type=jnp.float32,
+                    )
+                    x = jnp.where(valid_bl_p, v_exp * mx_ref[...], 0.0)
+                else:
+                    x = jnp.where(valid_q_3d, v_q * mx_ref[...], 0.0)
+            else:
+                x = v_q
+
+            tok_row = tok_idx[:, None]
+            tok_col = tok_idx[None, :]
+            tril_strict = tok_row > tok_col
+            tril_incl = tok_row >= tok_col
+            diag_mask = tok_row == tok_col
+
+            da_cumsum = jnp.sum(
+                jnp.where(tril_incl[None, :, :], adt_bl[:, None, :], 0.0), axis=-1
+            )
+
+            cb = jax.lax.dot_general(
+                c_rot,
+                b_rot,
+                (((2,), (2,)), ((0,), (0,))),
+                precision=jax.lax.Precision.HIGHEST,
+                preferred_element_type=jnp.float32,
+            )
+            da_diff = da_cumsum[:, :, None] - da_cumsum[:, None, :]
+            strict_decay = (
+                jnp.exp(jnp.clip(da_diff, _DECAY_LOG_MIN, 0.0)) * w_bl[:, None, :]
+            )
+            decay_mat = jnp.where(
+                tril_strict[None, :, :],
+                strict_decay,
+                jnp.where(diag_mask[None, :, :], gamma_bl[:, :, None], 0.0),
+            )
+            intra_k = cb * decay_mat
+            y_intra = jax.lax.dot_general(
+                intra_k,
+                x,
+                (((2,), (1,)), ((0,), (0,))),
+                precision=jax.lax.Precision.HIGHEST,
+                preferred_element_type=jnp.float32,
+            )
+
+            da_end = da_cumsum[:, -1:]
+            decay_to_end = (
+                jnp.exp(jnp.clip(da_end - da_cumsum, _DECAY_LOG_MIN, 0.0)) * w_bl
+            )
+            b_dec = b_rot * decay_to_end[:, :, None]
+            bx_dec = jax.lax.dot_general(
+                x,
+                b_dec,
+                (((1,), (1,)), ((0,), (0,))),
+                precision=jax.lax.Precision.HIGHEST,
+                preferred_element_type=jnp.float32,
+            )
+
+            s = s_ref[...]
+            decay_from_start = jnp.exp(jnp.clip(da_cumsum, _DECAY_LOG_MIN, 0.0))
+            c_dec = c_rot * decay_from_start[:, :, None]
+            y_inter = jax.lax.dot_general(
+                c_dec,
+                s,
+                (((2,), (2,)), ((0,), (0,))),
+                precision=jax.lax.Precision.HIGHEST,
+                preferred_element_type=jnp.float32,
+            )
+
+            y_tot = y_intra + y_inter + d_ref[...][:, None, :] * x
+
+            if resolved_is_mimo:
+                assert z_buf is not None
+                assert mo_ref is not None and mz_ref is not None
+                z_q = jnp.where(valid_q_3d, z_buf[...].astype(jnp.float32), 0.0)
+                if R > 1:
+                    assert e_tok_t is not None and valid_bl_p is not None
+                    z_exp = jax.lax.dot_general(
+                        e_tok_t,
+                        z_q,
+                        (((2,), (1,)), ((0,), (0,))),
+                        precision=jax.lax.Precision.HIGHEST,
+                        preferred_element_type=jnp.float32,
+                    )
+                    y_gated = jnp.where(
+                        valid_bl_p,
+                        y_tot * jax.nn.silu(z_exp * mz_ref[...]) * mo_ref[...],
+                        0.0,
+                    )
+                    e_tok = jnp.swapaxes(e_tok_t, 1, 2)
+                    y_out = jax.lax.dot_general(
+                        e_tok,
+                        y_gated,
+                        (((2,), (1,)), ((0,), (0,))),
+                        precision=jax.lax.Precision.HIGHEST,
+                        preferred_element_type=jnp.float32,
+                    )
+                else:
+                    y_out = jnp.where(
+                        valid_q_3d,
+                        y_tot * jax.nn.silu(z_q * mz_ref[...]) * mo_ref[...],
+                        0.0,
+                    )
+                y_buf[...] = y_out.astype(in_dtype)
+            else:
+                y_buf[...] = y_tot.astype(in_dtype)
+
+            chunk_total_decay = jnp.exp(jnp.clip(da_end[:, 0], _DECAY_LOG_MIN, 0.0))
+            s_new = s * chunk_total_decay[:, None, None] + bx_dec
+            s_ref[...] = s_new
+
+            c_y = pltpu.make_async_copy(
+                y_buf, y_out_hbm_ref.at[c_i, pl.ds(h_off, hg)], sems.at[4]
+            )
+            c_y.start()
+
+            @pl.when(do_save)
+            def _save_final():
+                if need_rec_cast:
+                    assert s_out_buf is not None
+                    s_out_buf[...] = s_new.astype(rec_dtype)
+                    src_s = s_out_buf
+                else:
+                    src_s = s_ref
+                c_s = pltpu.make_async_copy(
+                    src_s,
+                    rec_out_hbm_ref.at[safe_out_slot, pl.ds(h_off, hg)],
+                    sems.at[3],
+                )
+                c_s.start()
+                c_s.wait()
+
+            c_y.wait()
+
+    grid_chunks = jnp.maximum(num_act_1d[0], jnp.int32(1))
+    y_out, rec_out = cast(
+        tuple[jax.Array, jax.Array],
+        pl.pallas_call(
+            kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=7,
+                in_specs=in_specs,
+                out_specs=[hbm_spec, hbm_spec],
+                scratch_shapes=scratch_shapes,
+                grid=(num_hg, grid_chunks),
+            ),
+            out_shape=[
+                jax.ShapeDtypeStruct((max_chunks, H, chunk_size, P), in_dtype),
+                jax.ShapeDtypeStruct(recurrent_state.shape, rec_dtype),
+            ],
+            input_output_aliases={11: 1},
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel", "arbitrary"),
+                vmem_limit_bytes=vmem_limit_bytes,
+                disable_bounds_checks=True,
+            ),
+            name="ssd3_fused_ragged_prefill_pallas",
+        )(*call_args),
+    )
+    return y_out, rec_out
+
+
+def _ssd3_fused_ragged_prefill_reference(
+    packed: PackedSSD3Prefill,
+    D_param: jax.Array,
+    mimo_x: jax.Array | None,
+    mimo_o: jax.Array | None,
+    mimo_z: jax.Array | None,
+    init_h_per_seq: jax.Array,
+    recurrent_state: jax.Array,
+    *,
+    chunk_size: int,
+    mimo_rank: int,
+    is_mimo: bool | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Pure-JAX float32 reference matching ``ssd3_fused_ragged_prefill_pallas``."""
+    H, _, P = packed.v_packed.shape
+    N = packed.B_packed.shape[-1]
+    R = mimo_rank
+    block_len = chunk_size * R
+    max_chunks = packed.chunk_tok_start.shape[0]
+    has_any_mimo_arg = any(
+        arg is not None for arg in (packed.z_packed, mimo_x, mimo_o, mimo_z)
+    )
+    resolved_is_mimo = (R > 1 or has_any_mimo_arg) if is_mimo is None else is_mimo
+    in_dtype = packed.v_packed.dtype
+    num_slots = recurrent_state.shape[0]
+    max_init = init_h_per_seq.shape[0]
+
+    tok_idx = jnp.arange(block_len, dtype=jnp.int32) // R
+    tok_q = jnp.arange(chunk_size, dtype=jnp.int32)
+    tok_row = tok_idx[:, None]
+    tok_col = tok_idx[None, :]
+    tril_strict = tok_row > tok_col
+    tril_incl = tok_row >= tok_col
+    diag_mask = tok_row == tok_col
+
+    valid_lens = (
+        jnp.full((max_chunks,), chunk_size, dtype=jnp.int32)
+        if packed.chunk_valid_len is None
+        else jnp.clip(packed.chunk_valid_len.astype(jnp.int32), 0, chunk_size)
+    )
+    init_h_f32 = init_h_per_seq.astype(jnp.float32)
+    init_s = jnp.zeros((H, P, N), dtype=jnp.float32)
+
+    def _scan_body(carry, c_i):
+        s_prev, rec_cur = carry
+        is_act = c_i < packed.num_active_chunks
+        t0 = packed.chunk_tok_start[c_i]
+        do_reset = packed.chunk_is_start[c_i] != 0
+        init_idx = packed.chunk_init_idx[c_i].astype(jnp.int32)
+        init_in_bounds = (init_idx >= 0) & (init_idx < max_init)
+        safe_init_idx = jnp.clip(init_idx, 0, max_init - 1)
+        do_init_read = do_reset & (packed.chunk_has_init[c_i] != 0) & init_in_bounds
+        out_slot = packed.chunk_out_slot[c_i]
+        valid_len = valid_lens[c_i]
+        valid_q = tok_q < valid_len
+        valid_bl = tok_idx < valid_len
+
+        s = jnp.where(
+            do_reset,
+            jnp.where(do_init_read, init_h_f32[safe_init_idx], jnp.zeros_like(s_prev)),
+            s_prev,
+        )
+
+        v_q = jnp.where(
+            valid_q[None, :, None],
+            jax.lax.dynamic_slice(
+                packed.v_packed, (0, t0, 0), (H, chunk_size, P)
+            ).astype(jnp.float32),
+            0.0,
+        )
+        b_rot = jnp.where(
+            valid_bl[None, :, None],
+            jax.lax.dynamic_slice(
+                packed.B_packed, (0, t0 * R, 0), (H, block_len, N)
+            ).astype(jnp.float32),
+            0.0,
+        )
+        c_rot = jnp.where(
+            valid_bl[None, :, None],
+            jax.lax.dynamic_slice(
+                packed.C_packed, (0, t0 * R, 0), (H, block_len, N)
+            ).astype(jnp.float32),
+            0.0,
+        )
+        adt_bl = jnp.where(
+            valid_bl[None, :], packed.adt_c[c_i].astype(jnp.float32), 0.0
+        )
+        w_bl = jnp.where(valid_bl[None, :], packed.w_c[c_i].astype(jnp.float32), 0.0)
+        gamma_bl = jnp.where(
+            valid_bl[None, :], packed.gamma_c[c_i].astype(jnp.float32), 0.0
+        )
+
+        if resolved_is_mimo:
+            assert packed.z_packed is not None
+            assert mimo_x is not None and mimo_o is not None and mimo_z is not None
+            x = jnp.where(
+                valid_bl[None, :, None],
+                (
+                    v_q[:, :, None, :] * mimo_x[:, None, :, :].astype(jnp.float32)
+                ).reshape(H, block_len, P),
+                0.0,
+            )
+        else:
+            x = v_q
+
+        da_cumsum = jnp.sum(
+            jnp.where(tril_incl[None, :, :], adt_bl[:, None, :], 0.0), axis=-1
+        )
+        cb = jax.lax.dot_general(
+            c_rot,
+            b_rot,
+            (((2,), (2,)), ((0,), (0,))),
+            precision=jax.lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )
+        da_diff = da_cumsum[:, :, None] - da_cumsum[:, None, :]
+        strict_decay = (
+            jnp.exp(jnp.clip(da_diff, _DECAY_LOG_MIN, 0.0)) * w_bl[:, None, :]
+        )
+        decay_mat = jnp.where(
+            tril_strict[None, :, :],
+            strict_decay,
+            jnp.where(diag_mask[None, :, :], gamma_bl[:, :, None], 0.0),
+        )
+        y_intra = jax.lax.dot_general(
+            cb * decay_mat,
+            x,
+            (((2,), (1,)), ((0,), (0,))),
+            precision=jax.lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )
+        da_end = da_cumsum[:, -1:]
+        decay_to_end = jnp.exp(jnp.clip(da_end - da_cumsum, _DECAY_LOG_MIN, 0.0)) * w_bl
+        b_dec = b_rot * decay_to_end[:, :, None]
+        bx_dec = jax.lax.dot_general(
+            x,
+            b_dec,
+            (((1,), (1,)), ((0,), (0,))),
+            precision=jax.lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )
+        decay_from_start = jnp.exp(jnp.clip(da_cumsum, _DECAY_LOG_MIN, 0.0))
+        c_dec = c_rot * decay_from_start[:, :, None]
+        y_inter = jax.lax.dot_general(
+            c_dec,
+            s,
+            (((2,), (2,)), ((0,), (0,))),
+            precision=jax.lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )
+        y_tot = y_intra + y_inter + D_param.astype(jnp.float32)[:, None, None] * x
+
+        if resolved_is_mimo:
+            assert packed.z_packed is not None
+            assert mimo_o is not None and mimo_z is not None
+            z_q = jnp.where(
+                valid_q[None, :, None],
+                jax.lax.dynamic_slice(
+                    packed.z_packed, (0, t0, 0), (H, chunk_size, P)
+                ).astype(jnp.float32),
+                0.0,
+            )
+            y_4d = y_tot.reshape(H, chunk_size, R, P)
+            gated = jnp.where(
+                valid_q[None, :, None, None],
+                y_4d
+                * jax.nn.silu(
+                    z_q[:, :, None, :] * mimo_z[:, None, :, :].astype(jnp.float32)
+                )
+                * mimo_o[:, None, :, :].astype(jnp.float32),
+                0.0,
+            )
+            y_out = jnp.sum(gated, axis=2).astype(in_dtype)
+        else:
+            y_out = y_tot.astype(in_dtype)
+
+        chunk_total_decay = jnp.exp(jnp.clip(da_end[:, 0], _DECAY_LOG_MIN, 0.0))
+        s_new = s * chunk_total_decay[:, None, None] + bx_dec
+        s_next = jnp.where(is_act, s_new, s_prev)
+        write_slot = jnp.where(
+            is_act & (out_slot >= 0) & (out_slot < num_slots), out_slot, num_slots
+        )
+        rec_next = rec_cur.at[write_slot].set(
+            s_new.astype(recurrent_state.dtype), mode="drop"
+        )
+        y_out = jnp.where(is_act, y_out, jnp.zeros_like(y_out))
+        return (s_next, rec_next), y_out
+
+    (_, rec_out), y_chunks = jax.lax.scan(
+        _scan_body,
+        (init_s, recurrent_state),
+        jnp.arange(max_chunks, dtype=jnp.int32),
+    )
+    return y_chunks, rec_out
