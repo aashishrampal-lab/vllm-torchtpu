@@ -208,6 +208,7 @@ def _estimate_prefill_vmem_bytes(
     rec_dtype: jax.typing.DTypeLike,
     num_sublanes: int,
     num_lanes: int,
+    double_buffer: bool = False,
 ) -> int:
     """Estimate peak VMEM bytes for one ``ssd3_fused_ragged_prefill_pallas`` step.
 
@@ -245,10 +246,16 @@ def _estimate_prefill_vmem_bytes(
         else 0
     )
     v_count = 3 if is_mimo else 2
-    dma_stream_bytes = v_count * _aligned_vmem_tile_bytes(
-        head_block, chunk_size, head_dim, in_bytes, num_sublanes, num_lanes
-    ) + 2 * _aligned_vmem_tile_bytes(
-        head_block, block_len, d_state, in_bytes, num_sublanes, num_lanes
+    dma_bufs = 2 if double_buffer else 1
+    dma_stream_bytes = dma_bufs * (
+        v_count
+        * _aligned_vmem_tile_bytes(
+            head_block, chunk_size, head_dim, in_bytes, num_sublanes, num_lanes
+        )
+        + 2
+        * _aligned_vmem_tile_bytes(
+            head_block, block_len, d_state, in_bytes, num_sublanes, num_lanes
+        )
     )
     # Persistent 2D BlockSpecs: double-buffered (adt, w, gamma) of shape
     # (head_block, block_len) + single-buffered D of shape (head_block, head_dim).
@@ -1187,8 +1194,14 @@ def ssd3_fused_ragged_prefill_pallas(
 ) -> tuple[jax.Array, jax.Array]:
     """Single-kernel fused trapezoidal SSD-3 prefill kernel over active chunks.
 
-    All contractions run in ``float32`` at ``jax.lax.Precision.HIGHEST`` to
-    match stock SSD-3 numerics. Chunks ``[0, packed.num_active_chunks)`` in
+    Preserves stock ``float32`` / ``jax.lax.Precision.HIGHEST`` numerics:
+    ``y_intra``, ``bx_dec``, and ``y_inter`` run in ``float32`` at
+    ``Precision.HIGHEST``, while contractions whose inputs are already
+    ``bfloat16`` in HBM (``C @ B^T`` and MIMO ``v``/``z`` token expansion) use
+    bit-exact 1-pass ``bfloat16`` -> ``float32`` MXU accumulation (falling back
+    to ``Precision.HIGHEST`` for ``float32`` streams). Uses ping-pong
+    double-buffered HBM DMAs whenever the double-buffered VMEM estimate fits
+    within the scoped VMEM budget. Chunks ``[0, packed.num_active_chunks)`` in
     ``Y_out_chunks`` contain the computed outputs; inactive trailing chunks
     ``>= packed.num_active_chunks`` are not written by the Pallas grid.
 
@@ -1373,18 +1386,56 @@ def ssd3_fused_ragged_prefill_pallas(
         in_specs.extend([hbm_spec, mimo_spec, mimo_spec, mimo_spec])
         call_args.extend([packed.z_packed, mx_t, mo_t, mz_t])
 
-    num_sems = 6 if resolved_is_mimo else 5
+    use_double_buffer = (
+        _estimate_prefill_vmem_bytes(
+            hg,
+            P,
+            N,
+            chunk_size,
+            R,
+            is_mimo=resolved_is_mimo,
+            input_dtype=vmem_in_dtype,
+            rec_dtype=rec_dtype,
+            num_sublanes=num_sublanes,
+            num_lanes=num_lanes,
+            double_buffer=True,
+        )
+        <= (
+            vmem_limit_bytes
+            if vmem_limit_bytes is not None
+            else vmem_capacity_bytes
+        )
+    )
+    nbuf = 2 if use_double_buffer else 1
+    use_bf16_cb = (
+        jnp.dtype(packed.B_packed.dtype) == jnp.bfloat16
+        and jnp.dtype(packed.C_packed.dtype) == jnp.bfloat16
+    )
+    use_bf16_v_etok = jnp.dtype(in_dtype) == jnp.bfloat16
+    use_bf16_z_etok = (
+        resolved_is_mimo
+        and packed.z_packed is not None
+        and jnp.dtype(packed.z_packed.dtype) == jnp.bfloat16
+    )
+
     scratch_shapes: list[Any] = [
         pltpu.VMEM((hg, P, N), jnp.float32),
-        pltpu.VMEM((hg, chunk_size, P), in_dtype),
-        pltpu.VMEM((hg, block_len, N), packed.B_packed.dtype),
-        pltpu.VMEM((hg, block_len, N), packed.C_packed.dtype),
-        pltpu.VMEM((hg, chunk_size, P), in_dtype),
-        pltpu.SemaphoreType.DMA((num_sems,)),
+        pltpu.VMEM((nbuf, hg, chunk_size, P), in_dtype),
+        pltpu.VMEM((nbuf, hg, block_len, N), packed.B_packed.dtype),
+        pltpu.VMEM((nbuf, hg, block_len, N), packed.C_packed.dtype),
+        pltpu.VMEM((nbuf, hg, chunk_size, P), in_dtype),
+        pltpu.SemaphoreType.DMA((nbuf,)),  # r_v_sems
+        pltpu.SemaphoreType.DMA((nbuf,)),  # r_b_sems
+        pltpu.SemaphoreType.DMA((nbuf,)),  # r_c_sems
+        pltpu.SemaphoreType.DMA((nbuf,)),  # w_y_sems
+        pltpu.SemaphoreType.DMA((1,)),  # s_sem
     ]
     if resolved_is_mimo:
         assert packed.z_packed is not None
-        scratch_shapes.append(pltpu.VMEM((hg, chunk_size, P), packed.z_packed.dtype))
+        scratch_shapes.append(
+            pltpu.VMEM((nbuf, hg, chunk_size, P), packed.z_packed.dtype)
+        )
+        scratch_shapes.append(pltpu.SemaphoreType.DMA((nbuf,)))  # r_z_sems
     if need_rec_cast:
         scratch_shapes.append(pltpu.VMEM((hg, P, N), rec_dtype))
 
@@ -1427,26 +1478,125 @@ def ssd3_fused_ragged_prefill_pallas(
         b_buf = refs[idx + 2]
         c_buf = refs[idx + 3]
         y_buf = refs[idx + 4]
-        sems = refs[idx + 5]
-        idx += 6
+        r_v_sems = refs[idx + 5]
+        r_b_sems = refs[idx + 6]
+        r_c_sems = refs[idx + 7]
+        w_y_sems = refs[idx + 8]
+        s_sem = refs[idx + 9]
+        idx += 10
 
         z_buf = None
+        r_z_sems = None
         if resolved_is_mimo:
             z_buf = refs[idx]
-            idx += 1
+            r_z_sems = refs[idx + 1]
+            idx += 2
         s_out_buf = refs[idx] if need_rec_cast else None
 
         g_i = pl.program_id(0)
         c_i = pl.program_id(1)
+        n_act = num_act_ref[0]
         h_off = g_i * hg
 
-        @pl.when(c_i < num_act_ref[0])
-        def _run_chunk():
-            t0_sub = jnp.minimum(
-                jnp.maximum(tok_start_ref[c_i], jnp.int32(0)), jnp.int32(max_t0_sub)
+        cur = (c_i & 1) if use_double_buffer else 0
+        nxt = ((c_i + 1) & 1) if use_double_buffer else 0
+
+        def _t0_for(ci):
+            ts = jnp.minimum(
+                jnp.maximum(tok_start_ref[ci], jnp.int32(0)), jnp.int32(max_t0_sub)
             )
-            t0 = t0_sub * num_sublanes
-            t0_r = t0_sub * (num_sublanes * R)
+            return ts * num_sublanes, ts * (num_sublanes * R)
+
+        def _start_reads(ci, slot):
+            t0, t0_r = _t0_for(ci)
+            pltpu.make_async_copy(
+                v_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0, chunk_size)],
+                v_buf.at[slot],
+                r_v_sems.at[slot],
+            ).start()
+            pltpu.make_async_copy(
+                b_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0_r, block_len)],
+                b_buf.at[slot],
+                r_b_sems.at[slot],
+            ).start()
+            pltpu.make_async_copy(
+                c_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0_r, block_len)],
+                c_buf.at[slot],
+                r_c_sems.at[slot],
+            ).start()
+            if resolved_is_mimo:
+                assert (
+                    z_hbm_ref is not None
+                    and z_buf is not None
+                    and r_z_sems is not None
+                )
+                pltpu.make_async_copy(
+                    z_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0, chunk_size)],
+                    z_buf.at[slot],
+                    r_z_sems.at[slot],
+                ).start()
+
+        def _wait_reads(ci, slot):
+            t0, t0_r = _t0_for(ci)
+            pltpu.make_async_copy(
+                v_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0, chunk_size)],
+                v_buf.at[slot],
+                r_v_sems.at[slot],
+            ).wait()
+            pltpu.make_async_copy(
+                b_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0_r, block_len)],
+                b_buf.at[slot],
+                r_b_sems.at[slot],
+            ).wait()
+            pltpu.make_async_copy(
+                c_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0_r, block_len)],
+                c_buf.at[slot],
+                r_c_sems.at[slot],
+            ).wait()
+            if resolved_is_mimo:
+                assert (
+                    z_hbm_ref is not None
+                    and z_buf is not None
+                    and r_z_sems is not None
+                )
+                pltpu.make_async_copy(
+                    z_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0, chunk_size)],
+                    z_buf.at[slot],
+                    r_z_sems.at[slot],
+                ).wait()
+
+        def _start_y_write(ci, slot):
+            pltpu.make_async_copy(
+                y_buf.at[slot],
+                y_out_hbm_ref.at[ci, pl.ds(h_off, hg)],
+                w_y_sems.at[slot],
+            ).start()
+
+        def _wait_y_write(ci, slot):
+            pltpu.make_async_copy(
+                y_buf.at[slot],
+                y_out_hbm_ref.at[ci, pl.ds(h_off, hg)],
+                w_y_sems.at[slot],
+            ).wait()
+
+        @pl.when(c_i < n_act)
+        def _run_chunk():
+            if use_double_buffer:
+
+                @pl.when(c_i == 0)
+                def _pf0():
+                    _start_reads(0, 0)
+
+                @pl.when((c_i + 1) < n_act)
+                def _pfnxt():
+                    _start_reads(c_i + 1, nxt)
+
+                @pl.when(c_i >= 2)
+                def _drain_y2():
+                    _wait_y_write(c_i - 2, cur)
+            else:
+                _start_reads(c_i, 0)
+
             is_start = is_start_ref[c_i] != 0
             raw_init_c = init_idx_ref[c_i]
             init_valid = (raw_init_c >= 0) & (raw_init_c < max_init)
@@ -1464,54 +1614,27 @@ def ssd3_fused_ragged_prefill_pallas(
                 jnp.maximum(out_slot, jnp.int32(0)), jnp.int32(num_slots - 1)
             )
 
-            c_v = pltpu.make_async_copy(
-                v_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0, chunk_size)],
-                v_buf,
-                sems.at[0],
-            )
-            c_b = pltpu.make_async_copy(
-                b_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0_r, block_len)],
-                b_buf,
-                sems.at[1],
-            )
-            c_c = pltpu.make_async_copy(
-                c_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0_r, block_len)],
-                c_buf,
-                sems.at[2],
-            )
-            c_v.start()
-            c_b.start()
-            c_c.start()
-
-            c_z = None
-            if resolved_is_mimo:
-                assert z_hbm_ref is not None and z_buf is not None
-                c_z = pltpu.make_async_copy(
-                    z_hbm_ref.at[pl.ds(h_off, hg), pl.ds(t0, chunk_size)],
-                    z_buf,
-                    sems.at[5],
-                )
-                c_z.start()
-
             @pl.when(do_init_read)
-            def _load_init():
-                c_init = pltpu.make_async_copy(
+            def _start_init():
+                pltpu.make_async_copy(
                     init_h_hbm_ref.at[safe_init_idx, pl.ds(h_off, hg)],
                     s_ref,
-                    sems.at[3],
-                )
-                c_init.start()
-                c_init.wait()
+                    s_sem.at[0],
+                ).start()
 
             @pl.when(do_zero_init)
             def _zero_init():
                 s_ref[...] = jnp.zeros((hg, P, N), dtype=jnp.float32)
 
-            c_v.wait()
-            c_b.wait()
-            c_c.wait()
-            if c_z is not None:
-                c_z.wait()
+            _wait_reads(c_i, cur)
+
+            @pl.when(do_init_read)
+            def _wait_init():
+                pltpu.make_async_copy(
+                    init_h_hbm_ref.at[safe_init_idx, pl.ds(h_off, hg)],
+                    s_ref,
+                    s_sem.at[0],
+                ).wait()
 
             # Zero-mask invalid tail/adjacent-request rows with `jnp.where`
             # before any matmul so `0.0 * Inf/NaN` from co-batched sequences
@@ -1536,39 +1659,67 @@ def ssd3_fused_ragged_prefill_pallas(
             w_bl = jnp.where(valid_bl_2d, w_ref[...].astype(jnp.float32), 0.0)
             gamma_bl = jnp.where(valid_bl_2d, gamma_ref[...].astype(jnp.float32), 0.0)
 
-            v_q = jnp.where(valid_q_3d, v_buf[...].astype(jnp.float32), 0.0)
-            b_rot = jnp.where(valid_bl_n, b_buf[...].astype(jnp.float32), 0.0)
-            c_rot = jnp.where(valid_bl_n, c_buf[...].astype(jnp.float32), 0.0)
+            v_raw = v_buf[cur]
+            b_raw = b_buf[cur]
+            c_raw = c_buf[cur]
+
+            if use_bf16_cb:
+                # Both B and C are natively bfloat16 in HBM, so 1-pass BF16->FP32
+                # MXU accumulation is bit-exact to 6-pass FP32 Precision.HIGHEST.
+                b_rot_bf16 = jnp.where(valid_bl_n, b_raw, jnp.zeros_like(b_raw))
+                c_rot_bf16 = jnp.where(valid_bl_n, c_raw, jnp.zeros_like(c_raw))
+                b_rot = b_rot_bf16.astype(jnp.float32)
+                c_rot = c_rot_bf16.astype(jnp.float32)
+            else:
+                b_rot_bf16 = None
+                c_rot_bf16 = None
+                b_rot = jnp.where(valid_bl_n, b_raw.astype(jnp.float32), 0.0)
+                c_rot = jnp.where(valid_bl_n, c_raw.astype(jnp.float32), 0.0)
 
             tok_idx = jnp.arange(block_len, dtype=jnp.int32) // R
-            e_tok_t = None
-            valid_bl_p = None
+            e_tok_t_bf16 = None
+            e_tok_t_f32 = None
             if resolved_is_mimo:
                 assert mx_ref is not None
                 if R > 1:
-                    valid_bl_p = (
-                        jax.lax.broadcasted_iota(jnp.int32, (hg, block_len, P), 1)
-                        < valid_bl_len
-                    )
                     tok_q = jnp.arange(chunk_size, dtype=jnp.int32)
-                    e_tok_t = jnp.broadcast_to(
-                        (tok_idx[:, None] == tok_q[None, :]).astype(jnp.float32)[
-                            None, :, :
-                        ],
-                        (hg, block_len, chunk_size),
-                    )
-                    v_exp = jax.lax.dot_general(
-                        e_tok_t,
-                        v_q,
-                        (((2,), (1,)), ((0,), (0,))),
-                        precision=jax.lax.Precision.HIGHEST,
-                        preferred_element_type=jnp.float32,
-                    )
-                    x = jnp.where(valid_bl_p, v_exp * mx_ref[...], 0.0)
+                    e_mask = (tok_idx[:, None] == tok_q[None, :])[None, :, :]
+                    if use_bf16_v_etok or use_bf16_z_etok:
+                        e_tok_t_bf16 = jnp.broadcast_to(
+                            e_mask.astype(jnp.bfloat16), (hg, block_len, chunk_size)
+                        )
+                    if (not use_bf16_v_etok) or (not use_bf16_z_etok):
+                        e_tok_t_f32 = jnp.broadcast_to(
+                            e_mask.astype(jnp.float32), (hg, block_len, chunk_size)
+                        )
+                    if use_bf16_v_etok:
+                        assert e_tok_t_bf16 is not None
+                        v_q_bf16 = jnp.where(valid_q_3d, v_raw, jnp.zeros_like(v_raw))
+                        v_exp = jax.lax.dot_general(
+                            e_tok_t_bf16,
+                            v_q_bf16,
+                            (((2,), (1,)), ((0,), (0,))),
+                            precision=jax.lax.Precision.DEFAULT,
+                            preferred_element_type=jnp.float32,
+                        )
+                    else:
+                        assert e_tok_t_f32 is not None
+                        v_q = jnp.where(valid_q_3d, v_raw.astype(jnp.float32), 0.0)
+                        v_exp = jax.lax.dot_general(
+                            e_tok_t_f32,
+                            v_q,
+                            (((2,), (1,)), ((0,), (0,))),
+                            precision=jax.lax.Precision.HIGHEST,
+                            preferred_element_type=jnp.float32,
+                        )
+                    # `v_q` is already zero-masked on invalid rows, so `v_exp`
+                    # is exact 0.0 on invalid rows without a second mask tensor.
+                    x = v_exp * mx_ref[...]
                 else:
-                    x = jnp.where(valid_q_3d, v_q * mx_ref[...], 0.0)
+                    v_q = jnp.where(valid_q_3d, v_raw.astype(jnp.float32), 0.0)
+                    x = v_q * mx_ref[...]
             else:
-                x = v_q
+                x = jnp.where(valid_q_3d, v_raw.astype(jnp.float32), 0.0)
 
             tok_row = tok_idx[:, None]
             tok_col = tok_idx[None, :]
@@ -1580,13 +1731,23 @@ def ssd3_fused_ragged_prefill_pallas(
                 jnp.where(tril_incl[None, :, :], adt_bl[:, None, :], 0.0), axis=-1
             )
 
-            cb = jax.lax.dot_general(
-                c_rot,
-                b_rot,
-                (((2,), (2,)), ((0,), (0,))),
-                precision=jax.lax.Precision.HIGHEST,
-                preferred_element_type=jnp.float32,
-            )
+            if use_bf16_cb:
+                assert c_rot_bf16 is not None and b_rot_bf16 is not None
+                cb = jax.lax.dot_general(
+                    c_rot_bf16,
+                    b_rot_bf16,
+                    (((2,), (2,)), ((0,), (0,))),
+                    precision=jax.lax.Precision.DEFAULT,
+                    preferred_element_type=jnp.float32,
+                )
+            else:
+                cb = jax.lax.dot_general(
+                    c_rot,
+                    b_rot,
+                    (((2,), (2,)), ((0,), (0,))),
+                    precision=jax.lax.Precision.HIGHEST,
+                    preferred_element_type=jnp.float32,
+                )
             da_diff = da_cumsum[:, :, None] - da_cumsum[:, None, :]
             strict_decay = (
                 jnp.exp(jnp.clip(da_diff, _DECAY_LOG_MIN, 0.0)) * w_bl[:, None, :]
@@ -1629,52 +1790,48 @@ def ssd3_fused_ragged_prefill_pallas(
                 preferred_element_type=jnp.float32,
             )
 
+            # Update recurrent state before MIMO gating to shrink VREG live ranges.
+            chunk_total_decay = jnp.exp(jnp.clip(da_end[:, 0], _DECAY_LOG_MIN, 0.0))
+            s_new = s * chunk_total_decay[:, None, None] + bx_dec
+            s_ref[...] = s_new
+
             y_tot = y_intra + y_inter + d_ref[...][:, None, :] * x
 
             if resolved_is_mimo:
                 assert z_buf is not None
                 assert mo_ref is not None and mz_ref is not None
-                z_q = jnp.where(valid_q_3d, z_buf[...].astype(jnp.float32), 0.0)
+                z_raw = z_buf[cur]
                 if R > 1:
-                    assert e_tok_t is not None and valid_bl_p is not None
-                    z_exp = jax.lax.dot_general(
-                        e_tok_t,
-                        z_q,
-                        (((2,), (1,)), ((0,), (0,))),
-                        precision=jax.lax.Precision.HIGHEST,
-                        preferred_element_type=jnp.float32,
-                    )
-                    y_gated = jnp.where(
-                        valid_bl_p,
-                        y_tot * jax.nn.silu(z_exp * mz_ref[...]) * mo_ref[...],
-                        0.0,
-                    )
-                    e_tok = jnp.swapaxes(e_tok_t, 1, 2)
-                    y_out = jax.lax.dot_general(
-                        e_tok,
-                        y_gated,
-                        (((2,), (1,)), ((0,), (0,))),
-                        precision=jax.lax.Precision.HIGHEST,
-                        preferred_element_type=jnp.float32,
-                    )
+                    if use_bf16_z_etok:
+                        assert e_tok_t_bf16 is not None
+                        z_q_bf16 = jnp.where(valid_q_3d, z_raw, jnp.zeros_like(z_raw))
+                        z_exp = jax.lax.dot_general(
+                            e_tok_t_bf16,
+                            z_q_bf16,
+                            (((2,), (1,)), ((0,), (0,))),
+                            precision=jax.lax.Precision.DEFAULT,
+                            preferred_element_type=jnp.float32,
+                        )
+                    else:
+                        assert e_tok_t_f32 is not None
+                        z_q = jnp.where(valid_q_3d, z_raw.astype(jnp.float32), 0.0)
+                        z_exp = jax.lax.dot_general(
+                            e_tok_t_f32,
+                            z_q,
+                            (((2,), (1,)), ((0,), (0,))),
+                            precision=jax.lax.Precision.HIGHEST,
+                            preferred_element_type=jnp.float32,
+                        )
+                    y_gated = y_tot * jax.nn.silu(z_exp * mz_ref[...]) * mo_ref[...]
+                    y_out = jnp.sum(y_gated.reshape(hg, chunk_size, R, P), axis=2)
                 else:
-                    y_out = jnp.where(
-                        valid_q_3d,
-                        y_tot * jax.nn.silu(z_q * mz_ref[...]) * mo_ref[...],
-                        0.0,
-                    )
-                y_buf[...] = y_out.astype(in_dtype)
+                    z_q = jnp.where(valid_q_3d, z_raw.astype(jnp.float32), 0.0)
+                    y_out = y_tot * jax.nn.silu(z_q * mz_ref[...]) * mo_ref[...]
+                y_buf[cur] = y_out.astype(in_dtype)
             else:
-                y_buf[...] = y_tot.astype(in_dtype)
+                y_buf[cur] = y_tot.astype(in_dtype)
 
-            chunk_total_decay = jnp.exp(jnp.clip(da_end[:, 0], _DECAY_LOG_MIN, 0.0))
-            s_new = s * chunk_total_decay[:, None, None] + bx_dec
-            s_ref[...] = s_new
-
-            c_y = pltpu.make_async_copy(
-                y_buf, y_out_hbm_ref.at[c_i, pl.ds(h_off, hg)], sems.at[4]
-            )
-            c_y.start()
+            _start_y_write(c_i, cur)
 
             @pl.when(do_save)
             def _save_final():
@@ -1687,12 +1844,23 @@ def ssd3_fused_ragged_prefill_pallas(
                 c_s = pltpu.make_async_copy(
                     src_s,
                     rec_out_hbm_ref.at[safe_out_slot, pl.ds(h_off, hg)],
-                    sems.at[3],
+                    s_sem.at[0],
                 )
                 c_s.start()
                 c_s.wait()
 
-            c_y.wait()
+            if use_double_buffer:
+
+                @pl.when(c_i == (n_act - 1))
+                def _drain_tail():
+
+                    @pl.when(c_i >= 1)
+                    def _drain_prev():
+                        _wait_y_write(c_i - 1, (c_i - 1) & 1)
+
+                    _wait_y_write(c_i, cur)
+            else:
+                _wait_y_write(c_i, 0)
 
     grid_chunks = jnp.maximum(num_act_1d[0], jnp.int32(1))
     y_out, rec_out = cast(

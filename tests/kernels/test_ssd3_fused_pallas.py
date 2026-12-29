@@ -1857,3 +1857,139 @@ def test_ssd3_prefill_vmem_boundary_and_oom_fallback_tpu() -> None:
             assert rec_ex.dtype == rec_dt
             assert bool(jnp.isfinite(y_ex[0]).all())
             assert bool(jnp.isfinite(rec_ex).all())
+
+
+@pytest.mark.parametrize(
+    ("is_mimo", "mimo_rank", "chunk_size"), [(False, 1, 16), (True, 4, 8)]
+)
+@pytest.mark.parametrize("in_dtype", [jnp.bfloat16, jnp.float32])
+@pytest.mark.parametrize("num_active", [0, 1, 2, 3])
+def test_ssd3_prefill_pallas_body_pingpong_edge_chunk_counts(
+    monkeypatch: pytest.MonkeyPatch,
+    is_mimo: bool,
+    mimo_rank: int,
+    chunk_size: int,
+    in_dtype,
+    num_active: int,
+) -> None:
+    """Exercise the real Pallas ping-pong DMA body across n_act={0,1,2,3}."""
+    from vllm_torchtpu.kernels.ssd_scan import ssd3_fused_pallas as mod
+
+    real_pallas_call = mod.pl.pallas_call
+    captured_nbuf: list[int] = []
+
+    def _interpret_pallas_call(*args, **kwargs):
+        grid_spec = kwargs["grid_spec"]
+        # scratch_shapes[1] is `v_buf` of shape `(nbuf, hg, chunk_size, P)`.
+        captured_nbuf.append(int(grid_spec.scratch_shapes[1].shape[0]))
+        kwargs["interpret"] = True
+        return real_pallas_call(*args, **kwargs)
+
+    monkeypatch.setattr(
+        mod,
+        "_get_tpu_vmem_geometry",
+        lambda *, interpret: (64 * 1024 * 1024, 8, 128, 48 * 1024 * 1024),
+    )
+    monkeypatch.setattr(mod, "is_supported_by_ssd3_prefill_pallas", lambda **_: True)
+    monkeypatch.setattr(mod.pl, "pallas_call", _interpret_pallas_call)
+
+    H, P, N = 4, 8, 16
+    packed, D, mx, mo, mz, init_h, rec, _ = _make_prefill_inputs(
+        num_heads=H,
+        mimo_rank=mimo_rank,
+        is_mimo=is_mimo,
+        head_dim=P,
+        d_state=N,
+        chunk_size=chunk_size,
+        in_dtype=in_dtype,
+        rec_dtype=jnp.float32,
+        seed=505 + num_active + mimo_rank,
+    )
+    packed = packed._replace(num_active_chunks=jnp.int32(num_active))
+
+    y_got, rec_got = ssd3_fused_ragged_prefill_pallas(
+        packed,
+        D,
+        mx,
+        mo,
+        mz,
+        init_h,
+        rec,
+        chunk_size=chunk_size,
+        mimo_rank=mimo_rank,
+        is_mimo=is_mimo,
+    )
+    y_ref, rec_ref = _ssd3_fused_ragged_prefill_reference(
+        packed,
+        D,
+        mx,
+        mo,
+        mz,
+        init_h,
+        rec,
+        chunk_size=chunk_size,
+        mimo_rank=mimo_rank,
+        is_mimo=is_mimo,
+    )
+    assert captured_nbuf == [2]
+    assert y_got.dtype == in_dtype
+    assert rec_got.dtype == jnp.float32
+    if num_active > 0:
+        np.testing.assert_allclose(
+            np.asarray(y_got[:num_active].astype(jnp.float32)),
+            np.asarray(y_ref[:num_active].astype(jnp.float32)),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+    np.testing.assert_allclose(
+        np.asarray(rec_got), np.asarray(rec_ref), rtol=1e-5, atol=1e-5
+    )
+
+
+def test_ssd3_prefill_pingpong_vmem_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify double-buffered DMA enables when VMEM fits and falls back when tight."""
+    from vllm_torchtpu.kernels.ssd_scan import ssd3_fused_pallas as mod
+
+    H, P, N, Q, R = 8, 64, 128, 32, 4
+    est_single = mod._estimate_prefill_vmem_bytes(
+        H, P, N, Q, R, is_mimo=True, input_dtype=jnp.bfloat16, rec_dtype=jnp.float32,
+        num_sublanes=8, num_lanes=128, double_buffer=False,
+    )
+    est_double = mod._estimate_prefill_vmem_bytes(
+        H, P, N, Q, R, is_mimo=True, input_dtype=jnp.bfloat16, rec_dtype=jnp.float32,
+        num_sublanes=8, num_lanes=128, double_buffer=True,
+    )
+    assert est_double > est_single
+
+    captured_nbuf: list[int] = []
+    vmem_limit_box = [est_double]
+
+    def _capture_pallas_call(kernel, *, grid_spec, out_shape, **_kwargs):
+        del kernel
+        captured_nbuf.append(int(grid_spec.scratch_shapes[1].shape[0]))
+        return lambda *_args: [jnp.zeros(s.shape, dtype=s.dtype) for s in out_shape]
+
+    monkeypatch.setattr(
+        mod,
+        "_get_tpu_vmem_geometry",
+        lambda *, interpret: (64 * 1024 * 1024, 8, 128, vmem_limit_box[0]),
+    )
+    monkeypatch.setattr(mod, "is_supported_by_ssd3_prefill_pallas", lambda **_: True)
+    monkeypatch.setattr(mod.pl, "pallas_call", _capture_pallas_call)
+
+    packed, D, mx, mo, mz, init_h, rec, _ = _make_prefill_inputs(
+        num_heads=H, mimo_rank=R, is_mimo=True, head_dim=P, d_state=N,
+        chunk_size=Q, in_dtype=jnp.bfloat16, rec_dtype=jnp.float32, seed=606,
+    )
+    # Fits double-buffered -> nbuf = 2.
+    ssd3_fused_ragged_prefill_pallas(
+        packed, D, mx, mo, mz, init_h, rec, chunk_size=Q, mimo_rank=R, is_mimo=True
+    )
+    # Tight budget between single- and double-buffered -> falls back to nbuf = 1.
+    vmem_limit_box[0] = est_single
+    ssd3_fused_ragged_prefill_pallas(
+        packed, D, mx, mo, mz, init_h, rec, chunk_size=Q, mimo_rank=R, is_mimo=True
+    )
+    assert captured_nbuf == [2, 1]
